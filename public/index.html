@@ -174,13 +174,16 @@
     <div id="statusLabel" style="font-size: 0.8rem; color: var(--text-muted); width: 150px; text-align: right;">Idle</div>
   </footer>
 
-  <!-- Hidden form for server-side CSV downloads (works on Chromebooks) -->
-  <form id="csvDownloadForm" method="POST" action="/api/download-csv" style="display:none;">
+  <!-- Points directly to your Render backend so this works from a local file -->
+  <form id="csvDownloadForm" method="POST" action="https://lil-music.onrender.com/api/download-csv" style="display:none;">
     <input type="hidden" name="name" id="csvFormName" />
     <input type="hidden" name="csv" id="csvFormContent" />
   </form>
 
   <script>
+    // Your live Render backend URL
+    const API_BASE = "https://lil-music.onrender.com";
+
     const audio = document.getElementById("audio");
     const statusLabel = document.getElementById("statusLabel");
 
@@ -260,13 +263,12 @@
       });
     }
 
-    // Live Spotify-style Search
     async function runSearch() {
       const q = document.getElementById("globalSearchInput").value.trim();
       if (!q) return;
       statusLabel.textContent = "Searching...";
       try {
-        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+        const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(q)}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Search failed");
         activePlaylistId = null;
@@ -276,22 +278,21 @@
         render();
         statusLabel.textContent = `Found ${activeViewTracks.length} songs`;
       } catch (err) {
-        statusLabel.textContent = "Search error";
-        alert(err.message);
+        statusLabel.textContent = "Server waking up...";
+        alert("Could not reach server (it may be waking up—wait 30 seconds and try again): " + err.message);
       }
     }
 
     document.getElementById("globalSearchBtn").onclick = runSearch;
     document.getElementById("globalSearchInput").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
 
-    // Import Public Spotify Playlist URL into Player
     document.getElementById("importPublicBtn").onclick = async () => {
       const input = document.getElementById("publicLinkInput");
       const url = input.value.trim();
       if (!url) return;
       statusLabel.textContent = "Importing playlist...";
       try {
-        const res = await fetch(`/api/spotify-playlist?url=${encodeURIComponent(url)}`);
+        const res = await fetch(`${API_BASE}/api/spotify-playlist?url=${encodeURIComponent(url)}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to import");
 
@@ -311,7 +312,6 @@
       }
     };
 
-    // Direct Link -> Automatic Server .CSV Download
     document.getElementById("directCsvLinkBtn").onclick = () => {
       const url = document.getElementById("publicLinkInput").value.trim();
       if (!url) {
@@ -319,7 +319,7 @@
         return;
       }
       statusLabel.textContent = "Generating CSV...";
-      window.location.href = `/api/export-csv?url=${encodeURIComponent(url)}`;
+      window.open(`${API_BASE}/api/export-csv?url=${encodeURIComponent(url)}`, "_blank");
       setTimeout(() => { statusLabel.textContent = "CSV Downloaded"; }, 1500);
     };
 
@@ -341,7 +341,7 @@
       statusLabel.textContent = "Loading audio...";
       render();
 
-      audio.src = `/api/stream?q=${encodeURIComponent(`${t.title} ${t.artist}`)}`;
+      audio.src = `${API_BASE}/api/stream?q=${encodeURIComponent(`${t.title} ${t.artist}`)}`;
       audio.play()
         .then(() => { statusLabel.textContent = "Playing"; })
         .catch(() => { statusLabel.textContent = "Stream error"; });
@@ -355,7 +355,6 @@
     document.getElementById("nextBtn").onclick = () => { if (currentIdx + 1 < activeViewTracks.length) playTrack(currentIdx + 1); };
     document.getElementById("filterInput").oninput = render;
 
-    // Export current active playlist/search list via server HTTP download
     document.getElementById("downloadCsvBtn").onclick = () => {
       if (!activeViewTracks.length) return;
       const rows = ['"Track Name","Artist Name(s)","Album Name"'];
@@ -367,7 +366,6 @@
       document.getElementById("csvDownloadForm").submit();
     };
 
-    // Upload CSV
     document.getElementById("csvInput").onchange = (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -415,4 +413,3 @@
   </script>
 </body>
 </html>
-
