@@ -1,1 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lïl Müsic</title>
+  <style>
+    :root {
+      --bg-main: #0c0e13;
+      --bg-sidebar: #12151d;
+      --bg-card: #181c26;
+      --accent: #1ed760;
+      --accent-hover: #1fdf64;
+      --text-primary: #f3f4f6;
+      --text-muted: #9ca3af;
+      --border: #262b38;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: system-ui, -apple-system, sans-serif; }
+    body { background: var(--bg-main); color: var(--text-primary); display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+
+    header {
+      height: 60px;
+      background: #10131a;
+      border-bottom: 1px solid var(--border);
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand { font-size: 1.2rem; font-weight: 800; display: flex; align-items: center; gap: 8px; letter-spacing: -0.02em; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+
+    .search-box { display: flex; align-items: center; gap: 8px; flex: 1; max-width: 480px; }
+    input[type="text"] {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 0.86rem;
+      width: 100%;
+      outline: none;
+    }
+    input[type="text"]:focus { border-color: var(--accent); }
+
+    .btn { background: var(--accent); color: #000; font-weight: 700; border: none; padding: 8px 15px; border-radius: 999px; cursor: pointer; font-size: 0.83rem; white-space: nowrap; }
+    .btn:hover { background: var(--accent-hover); }
+    .btn-secondary { background: #202533; color: var(--text-primary); border: 1px solid var(--border); padding: 7px 13px; border-radius: 999px; cursor: pointer; font-weight: 600; font-size: 0.82rem; white-space: nowrap; }
+    .btn-secondary:hover { background: #2b3244; }
+
+    .workspace { display: flex; flex: 1; overflow: hidden; }
+    .sidebar { width: 265px; background: var(--bg-sidebar); border-right: 1px solid var(--border); padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .pl-list { list-style: none; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+    .pl-item { padding: 9px 12px; border-radius: 8px; cursor: pointer; color: var(--text-muted); font-size: 0.87rem; display: flex; justify-content: space-between; align-items: center; }
+    .pl-item:hover { background: var(--bg-card); color: var(--text-primary); }
+    .pl-item.active { background: rgba(30, 215, 96, 0.15); color: var(--accent); font-weight: 600; }
+
+    .import-box { background: var(--bg-card); border: 1px solid var(--border); border-radius: 10px; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .import-box input { border-radius: 6px; padding: 7px 10px; font-size: 0.8rem; }
+
+    .main { flex: 1; padding: 20px; display: flex; flex-direction: column; gap: 14px; overflow: hidden; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+
+    .table-wrap { flex: 1; overflow-y: auto; background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; }
+    table { width: 100%; border-collapse: collapse; text-align: left; font-size: 0.88rem; }
+    th { position: sticky; top: 0; background: #151923; color: var(--text-muted); padding: 11px 16px; font-size: 0.74rem; text-transform: uppercase; border-bottom: 1px solid var(--border); }
+    td { padding: 9px 16px; border-bottom: 1px solid rgba(38, 43, 56, 0.6); }
+    tr.row { cursor: pointer; }
+    tr.row:hover { background: rgba(255, 255, 255, 0.05); }
+    tr.row.playing { color: var(--accent); font-weight: 700; background: rgba(30, 215, 96, 0.08); }
+
+    .track-cell { display: flex; align-items: center; gap: 10px; }
+    .cover { width: 34px; height: 34px; border-radius: 4px; background: #262b38; object-fit: cover; flex-shrink: 0; }
+
+    footer {
+      height: 84px;
+      background: #10131a;
+      border-top: 1px solid var(--border);
+      padding: 0 22px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 18px;
+    }
+    .now-info { width: 240px; display: flex; align-items: center; gap: 10px; overflow: hidden; }
+    .now-title { font-weight: 600; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .now-artist { font-size: 0.78rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .center-controls { flex: 1; max-width: 540px; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+    .ctrl-row { display: flex; gap: 10px; }
+    .ctrl-btn { background: #202533; color: var(--text-primary); border: 1px solid var(--border); padding: 4px 12px; border-radius: 999px; cursor: pointer; font-size: 0.78rem; }
+    audio { width: 100%; height: 34px; filter: invert(0.9) hue-rotate(180deg); }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand"><div class="dot"></div><span>Lïl Müsic</span></div>
+
+    <div class="search-box">
+      <input type="text" id="globalSearchInput" placeholder="Search any song or artist..." />
+      <button type="button" class="btn" id="globalSearchBtn">Search</button>
+    </div>
+
+    <div style="display: flex; gap: 8px; align-items: center;">
+      <label class="btn-secondary" style="cursor: pointer;">
+        + Upload CSV
+        <input type="file" id="csvInput" accept=".csv" style="display: none;" />
+      </label>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="import-box">
+        <div style="font-size: 0.73rem; font-weight: 700; color: var(--text-muted);">SPOTIFY PLAYLIST LINK</div>
+        <input type="text" id="publicLinkInput" placeholder="Paste public playlist URL..." />
+        <div style="display: flex; gap: 6px;">
+          <button type="button" class="btn" id="importPublicBtn" style="flex: 1; border-radius: 6px; padding: 7px 8px;">▶ Play</button>
+          <button type="button" class="btn-secondary" id="directCsvLinkBtn" style="flex: 1; border-radius: 6px; padding: 7px 8px;">⬇ Get CSV</button>
+        </div>
+      </div>
+
+      <div style="font-size: 0.73rem; color: var(--text-muted); font-weight: 700; margin-top: 4px;">YOUR LIBRARY</div>
+      <ul class="pl-list" id="plList"></ul>
+    </aside>
+
+    <main class="main">
+      <div class="toolbar">
+        <div>
+          <h2 id="plTitle">Liked Songs</h2>
+          <span id="trackCount" style="font-size: 0.82rem; color: var(--text-muted);">3 songs</span>
+        </div>
+        <div style="display: flex; gap: 8px; align-items: center;">
+          <button type="button" class="btn-secondary" id="downloadCsvBtn">⬇ Export CSV</button>
+          <input type="text" id="filterInput" placeholder="Filter in list..." style="width: 180px; border-radius: 8px;" />
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width: 48px;">#</th>
+              <th>Track</th>
+              <th>Artist</th>
+              <th style="width: 75px;">Save</th>
+            </tr>
+          </thead>
+          <tbody id="tbody"></tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <footer>
+    <div class="now-info">
+      <img id="nowCover" class="cover" src="" alt="" style="display:none;" />
+      <div style="overflow:hidden;">
+        <div id="nowTitle" class="now-title">Ready</div>
+        <div id="nowArtist" class="now-artist">Search or pick a track</div>
+      </div>
+    </div>
+
+    <div class="center-controls">
+      <div class="ctrl-row">
+        <button type="button" class="ctrl-btn" id="prevBtn">⏮ Prev</button>
+        <button type="button" class="ctrl-btn" id="nextBtn">Next ⏭</button>
+      </div>
+      <audio id="audio" controls></audio>
+    </div>
+
+    <div id="statusLabel" style="font-size: 0.8rem; color: var(--text-muted); width: 150px; text-align: right;">Idle</div>
+  </footer>
+
+  <!-- Hidden form for server-side CSV downloads (works on Chromebooks) -->
+  <form id="csvDownloadForm" method="POST" action="/api/download-csv" style="display:none;">
+    <input type="hidden" name="name" id="csvFormName" />
+    <input type="hidden" name="csv" id="csvFormContent" />
+  </form>
+
+  <script>
+    const audio = document.getElementById("audio");
+    const statusLabel = document.getElementById("statusLabel");
+
+    let playlists = JSON.parse(localStorage.getItem("lil_music_v2")) || [
+      {
+        id: "liked",
+        name: "Liked Songs",
+        tracks: [
+          { title: "Midnight City", artist: "M83", cover: "" },
+          { title: "Blinding Lights", artist: "The Weeknd", cover: "" },
+          { title: "Sunset Lover", artist: "Petit Biscuit", cover: "" }
+        ]
+      }
+    ];
+
+    let activeViewTracks = playlists[0].tracks;
+    let activeViewName = playlists[0].name;
+    let activePlaylistId = playlists[0].id;
+    let currentIdx = -1;
+
+    function save() {
+      localStorage.setItem("lil_music_v2", JSON.stringify(playlists));
+    }
+
+    function render() {
+      const plList = document.getElementById("plList");
+      plList.innerHTML = "";
+      playlists.forEach(p => {
+        const li = document.createElement("li");
+        li.className = "pl-item" + (p.id === activePlaylistId ? " active" : "");
+        li.textContent = `${p.name} (${p.tracks.length})`;
+        li.onclick = () => {
+          activePlaylistId = p.id;
+          activeViewName = p.name;
+          activeViewTracks = p.tracks;
+          currentIdx = -1;
+          render();
+        };
+        plList.appendChild(li);
+      });
+
+      const q = document.getElementById("filterInput").value.toLowerCase();
+      const tbody = document.getElementById("tbody");
+      tbody.innerHTML = "";
+
+      document.getElementById("plTitle").textContent = activeViewName;
+      document.getElementById("trackCount").textContent = `${activeViewTracks.length} songs`;
+
+      activeViewTracks.forEach((t, i) => {
+        if (q && !t.title.toLowerCase().includes(q) && !t.artist.toLowerCase().includes(q)) return;
+        const tr = document.createElement("tr");
+        tr.className = "row" + (i === currentIdx ? " playing" : "");
+        const imgHtml = t.cover ? `<img class="cover" src="${escapeHtml(t.cover)}" alt="" />` : `<div class="cover"></div>`;
+
+        tr.innerHTML = `
+          <td>${i + 1}</td>
+          <td><div class="track-cell">${imgHtml}<span>${escapeHtml(t.title)}</span></div></td>
+          <td style="color:var(--text-muted)">${escapeHtml(t.artist)}</td>
+          <td><button type="button" class="btn-secondary" style="padding:3px 9px; font-size:0.75rem;">+ Like</button></td>
+        `;
+
+        tr.onclick = (e) => {
+          if (e.target.tagName === "BUTTON") {
+            e.stopPropagation();
+            const liked = playlists.find(p => p.id === "liked");
+            if (liked && !liked.tracks.some(x => x.title === t.title && x.artist === t.artist)) {
+              liked.tracks.unshift(t);
+              save();
+              render();
+              statusLabel.textContent = "Saved to Liked!";
+            }
+            return;
+          }
+          playTrack(i);
+        };
+        tbody.appendChild(tr);
+      });
+    }
+
+    // Live Spotify-style Search
+    async function runSearch() {
+      const q = document.getElementById("globalSearchInput").value.trim();
+      if (!q) return;
+      statusLabel.textContent = "Searching...";
+      try {
+        const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Search failed");
+        activePlaylistId = null;
+        activeViewName = `Search: "${q}"`;
+        activeViewTracks = data.tracks || [];
+        currentIdx = -1;
+        render();
+        statusLabel.textContent = `Found ${activeViewTracks.length} songs`;
+      } catch (err) {
+        statusLabel.textContent = "Search error";
+        alert(err.message);
+      }
+    }
+
+    document.getElementById("globalSearchBtn").onclick = runSearch;
+    document.getElementById("globalSearchInput").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
+
+    // Import Public Spotify Playlist URL into Player
+    document.getElementById("importPublicBtn").onclick = async () => {
+      const input = document.getElementById("publicLinkInput");
+      const url = input.value.trim();
+      if (!url) return;
+      statusLabel.textContent = "Importing playlist...";
+      try {
+        const res = await fetch(`/api/spotify-playlist?url=${encodeURIComponent(url)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Failed to import");
+
+        const newPl = { id: "pl-" + Date.now(), name: data.name, tracks: data.tracks };
+        playlists.unshift(newPl);
+        activePlaylistId = newPl.id;
+        activeViewName = newPl.name;
+        activeViewTracks = newPl.tracks;
+        currentIdx = -1;
+        save();
+        render();
+        input.value = "";
+        statusLabel.textContent = `Loaded ${data.tracks.length} songs`;
+      } catch (err) {
+        statusLabel.textContent = "Import failed";
+        alert(err.message);
+      }
+    };
+
+    // Direct Link -> Automatic Server .CSV Download
+    document.getElementById("directCsvLinkBtn").onclick = () => {
+      const url = document.getElementById("publicLinkInput").value.trim();
+      if (!url) {
+        alert("Paste a public Spotify playlist link first.");
+        return;
+      }
+      statusLabel.textContent = "Generating CSV...";
+      window.location.href = `/api/export-csv?url=${encodeURIComponent(url)}`;
+      setTimeout(() => { statusLabel.textContent = "CSV Downloaded"; }, 1500);
+    };
+
+    function playTrack(i) {
+      const t = activeViewTracks[i];
+      if (!t) return;
+      currentIdx = i;
+
+      document.getElementById("nowTitle").textContent = t.title;
+      document.getElementById("nowArtist").textContent = t.artist;
+      const nowCover = document.getElementById("nowCover");
+      if (t.cover) {
+        nowCover.src = t.cover;
+        nowCover.style.display = "block";
+      } else {
+        nowCover.style.display = "none";
+      }
+
+      statusLabel.textContent = "Loading audio...";
+      render();
+
+      audio.src = `/api/stream?q=${encodeURIComponent(`${t.title} ${t.artist}`)}`;
+      audio.play()
+        .then(() => { statusLabel.textContent = "Playing"; })
+        .catch(() => { statusLabel.textContent = "Stream error"; });
+    }
+
+    audio.addEventListener("ended", () => {
+      if (currentIdx + 1 < activeViewTracks.length) playTrack(currentIdx + 1);
+    });
+
+    document.getElementById("prevBtn").onclick = () => { if (currentIdx > 0) playTrack(currentIdx - 1); };
+    document.getElementById("nextBtn").onclick = () => { if (currentIdx + 1 < activeViewTracks.length) playTrack(currentIdx + 1); };
+    document.getElementById("filterInput").oninput = render;
+
+    // Export current active playlist/search list via server HTTP download
+    document.getElementById("downloadCsvBtn").onclick = () => {
+      if (!activeViewTracks.length) return;
+      const rows = ['"Track Name","Artist Name(s)","Album Name"'];
+      activeViewTracks.forEach(t => {
+        rows.push([t.title, t.artist, t.album || ""].map(v => `"${String(v).replace(/"/g, '""')}"`).join(","));
+      });
+      document.getElementById("csvFormName").value = activeViewName;
+      document.getElementById("csvFormContent").value = rows.join("\n");
+      document.getElementById("csvDownloadForm").submit();
+    };
+
+    // Upload CSV
+    document.getElementById("csvInput").onchange = (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (ev) => {
+        const lines = ev.target.result.split(/\r?\n/).filter(Boolean);
+        const headers = parseCSV(lines[0]).map(h => h.toLowerCase());
+        const tIdx = headers.findIndex(h => h.includes("track name") || h === "title" || h === "name");
+        const aIdx = headers.findIndex(h => h.includes("artist"));
+
+        const tracks = lines.slice(1).map(l => {
+          const cols = parseCSV(l);
+          return { title: cols[tIdx] || "", artist: cols[aIdx] || "Unknown", cover: "" };
+        }).filter(t => t.title);
+
+        const newPl = { id: "csv-" + Date.now(), name: file.name.replace(/\.csv$/i, ""), tracks };
+        playlists.unshift(newPl);
+        activePlaylistId = newPl.id;
+        activeViewName = newPl.name;
+        activeViewTracks = newPl.tracks;
+        save();
+        render();
+      };
+      reader.readAsText(file);
+    };
+
+    function parseCSV(text) {
+      const res = [];
+      let cur = "", inQ = false;
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (c === '"') inQ = !inQ;
+        else if (c === ',' && !inQ) { res.push(cur.trim()); cur = ""; }
+        else cur += c;
+      }
+      res.push(cur.trim());
+      return res;
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
+    }
+
+    render();
+  </script>
+</body>
+</html>
 
