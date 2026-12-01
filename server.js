@@ -1,7 +1,6 @@
 const express = require("express");
 const path = require("path");
-const crypto = require("crypto");
-const play = require("play-dl");
+const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -9,198 +8,224 @@ const PORT = process.env.PORT || 3000;
 const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || "";
 const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET || "";
 
-// In-memory session store mapping session IDs to Spotify access tokens
-const sessions = new Map();
-
 app.use(express.static(path.join(__dirname, "public")));
 
-function getRedirectUri(req) {
-  const proto = req.headers["x-forwarded-proto"] || req.protocol;
-  return `${proto}://${req.get("host")}/callback`;
+// Cached app-only Spotify token (NO user login needed)
+let cachedToken = "";
+let tokenExpiresAt = 0;
+
+async function getAppSpotifyToken() {
+  if (cachedToken && Date.now() < tokenExpiresAt - 60000) return cachedToken;
+  if (!CLIENT_ID || !CLIENT_SECRET) {
+    throw new Error("Missing SPOTIFY_CLIENT_ID or SPOTIFY_CLIENT_SECRET in Render Environment");
+  }
+
+  const auth = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64");
+  const res = await fetch("https://accounts.spotify.com/api/token", {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${auth}`,
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: "grant_type=client_credentials"
+  });
+  const data = await res.json();
+  if (!data.access_token) throw new Error("Failed to authenticate Spotify app token");
+
+  cachedToken = data.access_token;
+  tokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1000;
+  return cachedToken;
 }
 
-// 1. Start Spotify Login (Proxied through your domain)
-app.get("/auth/spotify", (req, res) => {
-  if (!CLIENT_ID || !CLIENT_SECRET) {
-    return res.status(500).send("Missing SPOTIFY_CLIENT_ID or SPOTIFY_CLIENT_SECRET in server environment variables.");
-  }
-  const state = crypto.randomBytes(16).toString("hex");
-  const scope = "playlist-read-private playlist-read-collaborative";
-  const params = new URLSearchParams({
-    response_type: "code",
-    client_id: CLIENT_ID,
-    scope,
-    redirect_uri: getRedirectUri(req),
-    state
-  });
-  res.redirect(`https://accounts.spotify.com/authorize?${params.toString()}`);
-});
-
-// 2. OAuth Callback: Exchange code for access token on server
-app.get("/callback", async (req, res) => {
-  const code = req.query.code;
-  if (!code) return res.redirect("/?error=auth_failed");
+// 1. Live Spotify-style Search (Songs & Artists, no login)
+app.get("/api/search", async (req, res) => {
+  const q = (req.query.q || "").trim();
+  if (!q) return res.json({ tracks: [] });
 
   try {
-    const authHeader = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64");
-    const tokenRes = await fetch("https://accounts.spotify.com/api/token", {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${authHeader}`,
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: new URLSearchParams({
-        grant_type: "authorization_code",
-        code,
-        redirect_uri: getRedirectUri(req)
-      })
-    });
-
-    const tokenData = await tokenRes.json();
-    if (!tokenData.access_token) {
-      return res.redirect("/?error=token_failed");
-    }
-
-    const sessionId = crypto.randomBytes(24).toString("hex");
-    sessions.set(sessionId, {
-      accessToken: tokenData.access_token,
-      expiresAt: Date.now() + (tokenData.expires_in || 3600) * 1000
-    });
-
-    res.redirect(`/?sp_session=${sessionId}`);
+    const token = await getAppSpotifyToken();
+    const apiRes = await fetch(
+      `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=25`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    const data = await apiRes.json();
+    const tracks = (data.tracks?.items || []).map(t => ({
+      title: t.name,
+      artist: (t.artists || []).map(a => a.name).join(", "),
+      album: t.album?.name || "",
+      cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || ""
+    }));
+    res.json({ tracks });
   } catch (err) {
-    console.error("OAuth callback error:", err.message);
-    res.redirect("/?error=server_error");
-  }
-});
-
-// 3. Fetch all user playlists (Exportify list view)
-app.get("/api/me/playlists", async (req, res) => {
-  const session = sessions.get(req.query.session);
-  if (!session || Date.now() > session.expiresAt) {
-    return res.status(401).json({ error: "Session expired. Please reconnect Spotify." });
-  }
-
-  try {
-    let url = "https://api.spotify.com/v1/me/playlists?limit=50";
-    const allPlaylists = [];
-
-    while (url) {
-      const apiRes = await fetch(url, {
-        headers: { Authorization: `Bearer ${session.accessToken}` }
-      });
-      const data = await apiRes.json();
-      if (!apiRes.ok) throw new Error(data.error?.message || "Failed to fetch playlists");
-
-      for (const item of data.items || []) {
-        allPlaylists.push({
-          id: item.id,
-          name: item.name,
-          owner: item.owner?.display_name || "Unknown",
-          total: item.tracks?.total || 0,
-          public: item.public
-        });
-      }
-      url = data.next;
-    }
-
-    res.json({ playlists: allPlaylists });
-  } catch (err) {
-    console.error("Playlists fetch error:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
 
-// 4. Fetch ALL tracks for a chosen playlist (handles 100+ songs automatically)
-app.get("/api/me/playlist-tracks", async (req, res) => {
-  const session = sessions.get(req.query.session);
-  const playlistId = req.query.id;
-  if (!session || Date.now() > session.expiresAt) {
-    return res.status(401).json({ error: "Session expired. Please reconnect Spotify." });
-  }
-  if (!playlistId) return res.status(400).json({ error: "Missing playlist ID" });
+// 2. Import ANY Public Spotify Playlist URL into Player (Supports 100+ songs, no login)
+app.get("/api/spotify-playlist", async (req, res) => {
+  const url = req.query.url || "";
+  const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
+  if (!match) return res.status(400).json({ error: "Invalid Spotify playlist link" });
 
   try {
-    let url = `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks?limit=100`;
+    const token = await getAppSpotifyToken();
+    const playlistId = match[1];
+
+    const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const meta = await metaRes.json();
+    if (!metaRes.ok) throw new Error(meta.error?.message || "Playlist must be set to Public");
+
+    let nextUrl = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100`;
     const tracks = [];
 
-    while (url) {
-      const apiRes = await fetch(url, {
-        headers: { Authorization: `Bearer ${session.accessToken}` }
+    while (nextUrl) {
+      const pageRes = await fetch(nextUrl, {
+        headers: { Authorization: `Bearer ${token}` }
       });
-      const data = await apiRes.json();
-      if (!apiRes.ok) throw new Error(data.error?.message || "Failed to fetch tracks");
+      const pageData = await pageRes.json();
+      if (!pageRes.ok) break;
 
-      for (const item of data.items || []) {
+      for (const item of pageData.items || []) {
         const t = item.track;
         if (!t || !t.name) continue;
         tracks.push({
           title: t.name,
-          artist: (t.artists || []).map(a => a.name).join(", ") || "Unknown Artist",
+          artist: (t.artists || []).map(a => a.name).join(", "),
           album: t.album?.name || "",
-          uri: t.uri || ""
+          cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || ""
         });
       }
-      url = data.next;
+      nextUrl = pageData.next;
     }
 
-    res.json({ tracks });
+    res.json({ name: meta.name || "Imported Playlist", tracks });
   } catch (err) {
-    console.error("Tracks fetch error:", err.message);
     res.status(500).json({ error: err.message });
   }
 });
 
-// 5. Public Spotify playlist URL fallback (no login required, max 100 tracks)
-app.get("/api/spotify-playlist", async (req, res) => {
+// 3. Direct Link-to-CSV File Download (Bypasses Chromebook blob download blocks)
+app.get("/api/export-csv", async (req, res) => {
   const url = req.query.url || "";
   const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
-  if (!match) return res.status(400).json({ error: "Invalid Spotify playlist URL" });
+  if (!match) return res.status(400).send("Invalid Spotify playlist link");
 
   try {
-    const embedUrl = `https://open.spotify.com/embed/playlist/${match[1]}`;
-    const response = await fetch(embedUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
-    const html = await response.text();
-    const jsonMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
-    if (!jsonMatch) return res.status(404).json({ error: "Playlist is private or unavailable." });
+    const token = await getAppSpotifyToken();
+    const playlistId = match[1];
 
-    const parsed = JSON.parse(jsonMatch[1]);
-    const entity = parsed?.props?.pageProps?.state?.data?.entity;
-    if (!entity || !entity.trackList) return res.status(404).json({ error: "No tracks found." });
+    const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    const meta = await metaRes.json();
+    if (!metaRes.ok) return res.status(400).send(meta.error?.message || "Playlist must be Public");
 
-    const tracks = entity.trackList.map(t => ({
-      title: t.title || "Unknown Title",
-      artist: t.subtitle || "Unknown Artist"
-    }));
-    res.json({ name: entity.name || "Imported Spotify Playlist", tracks });
+    let nextUrl = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100`;
+    const rows = ['"Track Name","Artist Name(s)","Album Name"'];
+
+    while (nextUrl) {
+      const pageRes = await fetch(nextUrl, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const pageData = await pageRes.json();
+      if (!pageRes.ok) break;
+
+      for (const item of pageData.items || []) {
+        const t = item.track;
+        if (!t || !t.name) continue;
+        const cols = [
+          t.name,
+          (t.artists || []).map(a => a.name).join(", "),
+          t.album?.name || ""
+        ].map(v => `"${String(v).replace(/"/g, '""')}"`);
+        rows.push(cols.join(","));
+      }
+      nextUrl = pageData.next;
+    }
+
+    const safeName = (meta.name || "playlist").replace(/[^a-z0-9]/gi, "_");
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${safeName}.csv"`);
+    res.send(rows.join("\n"));
   } catch (err) {
-    res.status(500).json({ error: "Failed to fetch public playlist" });
+    res.status(500).send("Failed to export CSV: " + err.message);
   }
 });
 
-// 6. Audio stream relay
+// 4. Server-side POST fallback to download active library/search view as .CSV
+app.use(express.urlencoded({ extended: true, limit: "5mb" }));
+app.post("/api/download-csv", (req, res) => {
+  const name = (req.body.name || "playlist").replace(/[^a-z0-9]/gi, "_");
+  const csvContent = req.body.csv || "";
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", `attachment; filename="${name}.csv"`);
+  res.send(csvContent);
+});
+
+// 5. Reliable Audio Stream Relay (Piped API fallback chain)
+const PIPED_INSTANCES = [
+  "https://pipedapi.kavin.rocks",
+  "https://pipedapi.adminforge.de",
+  "https://api.piped.private.coffee",
+  "https://pipedapi.leptons.xyz"
+];
+
 app.get("/api/stream", async (req, res) => {
-  const query = req.query.q;
+  const query = (req.query.q || "").trim();
   if (!query) return res.status(400).send("Missing query");
 
-  try {
-    const results = await play.search(`${query} official audio`, {
-      source: { youtube: "video" },
-      limit: 1
-    });
-    if (!results.length) return res.status(404).send("Track not found");
+  for (const instance of PIPED_INSTANCES) {
+    try {
+      const searchRes = await fetch(
+        `${instance}/search?q=${encodeURIComponent(query + " audio")}&filter=music_songs`,
+        { signal: AbortSignal.timeout(5000) }
+      );
+      if (!searchRes.ok) continue;
 
-    const streamInfo = await play.stream(results[0].url, { quality: 2 });
-    res.setHeader("Content-Type", streamInfo.type || "audio/webm");
-    res.setHeader("Transfer-Encoding", "chunked");
+      const searchData = await searchRes.json();
+      const first = (searchData.items || []).find(i => i.url && i.url.includes("/watch?v="));
+      if (!first) continue;
 
-    streamInfo.stream.on("error", () => {
-      if (!res.headersSent) res.status(500).end();
-    });
-    streamInfo.stream.pipe(res);
-  } catch (err) {
-    res.status(500).send("Failed to resolve audio stream");
+      const videoId = first.url.split("v=")[1]?.split("&")[0];
+      if (!videoId) continue;
+
+      const streamRes = await fetch(`${instance}/streams/${videoId}`, {
+        signal: AbortSignal.timeout(5000)
+      });
+      if (!streamRes.ok) continue;
+
+      const streamData = await streamRes.json();
+      const audioStreams = (streamData.audioStreams || []).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      const bestAudio = audioStreams.find(s => s.mimeType?.includes("mp4") || s.mimeType?.includes("m4a")) || audioStreams[0];
+
+      if (!bestAudio || !bestAudio.url) continue;
+
+      const audioFetch = await fetch(bestAudio.url, {
+        headers: req.headers.range ? { Range: req.headers.range } : {}
+      });
+
+      if (!audioFetch.ok && audioFetch.status !== 206) continue;
+
+      res.status(audioFetch.status);
+      res.setHeader("Content-Type", bestAudio.mimeType || "audio/mp4");
+      if (audioFetch.headers.get("content-length")) {
+        res.setHeader("Content-Length", audioFetch.headers.get("content-length"));
+      }
+      if (audioFetch.headers.get("content-range")) {
+        res.setHeader("Content-Range", audioFetch.headers.get("content-range"));
+      }
+      res.setHeader("Accept-Ranges", "bytes");
+
+      Readable.fromWeb(audioFetch.body).pipe(res);
+      return;
+    } catch (err) {
+      // Try next Piped node
+    }
   }
+
+  res.status(502).send("No audio stream available right now");
 });
 
 app.listen(PORT, () => {
