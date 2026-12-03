@@ -114,8 +114,8 @@
   <div class="workspace">
     <aside class="sidebar">
       <div class="import-box">
-        <div style="font-size: 0.73rem; font-weight: 700; color: var(--text-muted);">SPOTIFY PLAYLIST LINK</div>
-        <input type="text" id="publicLinkInput" placeholder="Paste public playlist URL..." />
+        <div style="font-size: 0.73rem; font-weight: 700; color: var(--text-muted);">PLAYLIST LINK (SPOTIFY / SOUNDCLOUD)</div>
+        <input type="text" id="publicLinkInput" placeholder="Paste Spotify or SoundCloud URL..." />
         <div style="display: flex; gap: 6px;">
           <button type="button" class="btn" id="importPublicBtn" style="flex: 1; border-radius: 6px; padding: 7px 8px;">▶ Play</button>
           <button type="button" class="btn-secondary" id="directCsvLinkBtn" style="flex: 1; border-radius: 6px; padding: 7px 8px;">⬇ Get CSV</button>
@@ -176,7 +176,7 @@
 
   <script>
     // PASTE YOUR CLOUDFLARE WORKER URL BELOW (no trailing slash)
-    const API_BASE = "https://lil-music-proxy.higuys392.workers.dev";
+    const API_BASE = "https://YOUR_WORKER_URL_HERE.workers.dev";
 
     const audio = document.getElementById("audio");
     const statusLabel = document.getElementById("statusLabel");
@@ -186,9 +186,9 @@
         id: "liked",
         name: "Liked Songs",
         tracks: [
-          { title: "Midnight City", artist: "M83", cover: "" },
-          { title: "Blinding Lights", artist: "The Weeknd", cover: "" },
-          { title: "Sunset Lover", artist: "Petit Biscuit", cover: "" }
+          { title: "Midnight City", artist: "M83", cover: "", scUrl: "" },
+          { title: "Blinding Lights", artist: "The Weeknd", cover: "", scUrl: "" },
+          { title: "Sunset Lover", artist: "Petit Biscuit", cover: "", scUrl: "" }
         ]
       }
     ];
@@ -257,7 +257,6 @@
       });
     }
 
-    // Saves CSV locally without opening any tab or leaving the page
     function saveLocalCsv(filename, rows) {
       const csvString = rows.join("\n");
       const dataUri = "data:text/csv;charset=utf-8," + encodeURIComponent(csvString);
@@ -299,7 +298,7 @@
       if (!url) return;
       statusLabel.textContent = "Importing playlist...";
       try {
-        const res = await fetch(`${API_BASE}/api/spotify-playlist?url=${encodeURIComponent(url)}`);
+        const res = await fetch(`${API_BASE}/api/playlist?url=${encodeURIComponent(url)}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to import");
 
@@ -323,12 +322,12 @@
       e.preventDefault();
       const url = document.getElementById("publicLinkInput").value.trim();
       if (!url) {
-        alert("Paste a public Spotify playlist link first.");
+        alert("Paste a public Spotify or SoundCloud playlist link first.");
         return;
       }
       statusLabel.textContent = "Fetching playlist...";
       try {
-        const res = await fetch(`${API_BASE}/api/spotify-playlist?url=${encodeURIComponent(url)}`);
+        const res = await fetch(`${API_BASE}/api/playlist?url=${encodeURIComponent(url)}`);
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to fetch playlist");
 
@@ -374,7 +373,7 @@
       statusLabel.textContent = "Loading audio...";
       render();
 
-      audio.src = `${API_BASE}/api/stream?q=${encodeURIComponent(`${t.title} ${t.artist}`)}`;
+      audio.src = `${API_BASE}/api/stream?q=${encodeURIComponent(`${t.title} ${t.artist}`)}&scUrl=${encodeURIComponent(t.scUrl || "")}`;
       audio.play()
         .then(() => { statusLabel.textContent = "Playing"; })
         .catch(() => { statusLabel.textContent = "Stream error"; });
@@ -400,7 +399,7 @@
 
         const tracks = lines.slice(1).map(l => {
           const cols = parseCSV(l);
-          return { title: cols[tIdx] || "", artist: cols[aIdx] || "Unknown", cover: "" };
+          return { title: cols[tIdx] || "", artist: cols[aIdx] || "Unknown", cover: "", scUrl: "" };
         }).filter(t => t.title);
 
         const newPl = { id: "csv-" + Date.now(), name: file.name.replace(/\.csv$/i, ""), tracks };
