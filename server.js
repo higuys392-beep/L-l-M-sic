@@ -225,20 +225,18 @@ app.get("/api/spotify-playlist", (req, res) => {
   res.redirect(307, `/api/playlist?url=${encodeURIComponent(req.query.url || "")}`);
 });
 
-// 3. Audio Stream Relay (Direct SoundCloud stream -> SoundCloud catalog -> Piped/Invidious fallback)
+// 3. Fast Parallel Audio Stream Relay (SoundCloud Full Tracks + Parallel Invidious/Piped Race)
 const PIPED_INSTANCES = [
   "https://pipedapi.kavin.rocks",
   "https://pipedapi.adminforge.de",
   "https://api.piped.private.coffee",
-  "https://pipedapi.leptons.xyz",
-  "https://pipedapi.nosebs.ru"
+  "https://pipedapi.leptons.xyz"
 ];
 
 const INVIDIOUS_INSTANCES = [
-  "https://inv.nadeko.net",
   "https://invidious.nerdvpn.de",
-  "https://invidious.privacyredirect.com",
-  "https://yewtu.be"
+  "https://inv.nadeko.net",
+  "https://invidious.privacyredirect.com"
 ];
 
 async function pipeAudioUrl(audioUrl, mimeType, req, res) {
@@ -264,6 +262,33 @@ async function pipeAudioUrl(audioUrl, mimeType, req, res) {
   return true;
 }
 
+async function resolveFastestYouTubeAudio(videoId) {
+  const tasks = [
+    ...INVIDIOUS_INSTANCES.map(async (instance) => {
+      const r = await fetch(`${instance}/api/v1/videos/${videoId}`, { signal: AbortSignal.timeout(5000) });
+      if (!r.ok) throw new Error("fail");
+      const data = await r.json();
+      const formats = (data.adaptiveFormats || [])
+        .filter(f => f.type?.startsWith("audio/"))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      const best = formats.find(f => f.type?.includes("mp4")) || formats[0];
+      if (!best?.url) throw new Error("no url");
+      return { url: best.url, mimeType: best.type.split(";")[0] };
+    }),
+    ...PIPED_INSTANCES.map(async (instance) => {
+      const r = await fetch(`${instance}/streams/${videoId}`, { signal: AbortSignal.timeout(5000) });
+      if (!r.ok) throw new Error("fail");
+      const data = await r.json();
+      const streams = (data.audioStreams || []).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      const best = streams.find(s => s.mimeType?.includes("mp4") || s.mimeType?.includes("m4a")) || streams[0];
+      if (!best?.url) throw new Error("no url");
+      return { url: best.url, mimeType: best.mimeType };
+    })
+  ];
+
+  return Promise.any(tasks);
+}
+
 app.get("/api/stream", async (req, res) => {
   const query = (req.query.q || "").trim();
   const scUrl = (req.query.scUrl || "").trim();
@@ -279,67 +304,35 @@ app.get("/api/stream", async (req, res) => {
 
     if (!query) return res.status(400).send("Missing query");
 
-    // B. Search SoundCloud catalog first for fast, reliable streaming
+    // B. Search SoundCloud for a full playable track (> 60s, skips 30s Go+ previews)
     try {
-      const scSearch = await soundcloud.tracks.search({ q: query, limit: 1 });
-      const firstSc = scSearch.collection?.[0];
-      if (firstSc && firstSc.permalink_url && firstSc.access === "playable") {
-        const scStream = await soundcloud.util.streamTrack(firstSc.permalink_url);
+      const scSearch = await soundcloud.tracks.search({ q: query, limit: 5 });
+      const fullTrack = (scSearch.collection || []).find(
+        t => t.permalink_url && t.policy === "ALLOW" && (t.duration || 0) > 60000
+      );
+      if (fullTrack) {
+        const scStream = await soundcloud.util.streamTrack(fullTrack.permalink_url);
         res.setHeader("Content-Type", "audio/mpeg");
         scStream.pipe(res);
         return;
       }
     } catch (e) {}
 
-    // C. Fallback to YouTube via Piped & Invidious nodes
+    // C. Parallel race across Invidious & Piped nodes
     const searchResult = await yts(`${query} official audio`);
     const video = searchResult.videos?.[0];
     if (!video || !video.videoId) return res.status(404).send("Track not found");
 
-    const videoId = video.videoId;
+    const best = await resolveFastestYouTubeAudio(video.videoId);
+    if (await pipeAudioUrl(best.url, best.mimeType, req, res)) return;
 
-    for (const instance of PIPED_INSTANCES) {
-      try {
-        const streamRes = await fetch(`${instance}/streams/${videoId}`, {
-          signal: AbortSignal.timeout(4500)
-        });
-        if (!streamRes.ok) continue;
-
-        const streamData = await streamRes.json();
-        const audioStreams = (streamData.audioStreams || []).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        const best = audioStreams.find(s => s.mimeType?.includes("mp4") || s.mimeType?.includes("m4a")) || audioStreams[0];
-
-        if (best?.url && (await pipeAudioUrl(best.url, best.mimeType, req, res))) {
-          return;
-        }
-      } catch (e) {}
-    }
-
-    for (const instance of INVIDIOUS_INSTANCES) {
-      try {
-        const invRes = await fetch(`${instance}/api/v1/videos/${videoId}`, {
-          signal: AbortSignal.timeout(4500)
-        });
-        if (!invRes.ok) continue;
-
-        const invData = await invRes.json();
-        const formats = (invData.adaptiveFormats || [])
-          .filter(f => f.type?.startsWith("audio/"))
-          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-        const best = formats.find(f => f.type?.includes("mp4")) || formats[0];
-
-        if (best?.url && (await pipeAudioUrl(best.url, best.type.split(";")[0], req, res))) {
-          return;
-        }
-      } catch (e) {}
-    }
-
-    res.status(502).send("All audio relays are currently busy");
+    res.status(502).send("Stream proxy failed");
   } catch (err) {
-    res.status(500).send(err.message);
+    res.status(502).send("Audio unavailable: " + err.message);
   }
 });
 
 app.listen(PORT, () => {
   console.log(`Lïl Müsic running on port ${PORT}`);
 });
+
