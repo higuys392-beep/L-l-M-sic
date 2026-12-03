@@ -3,7 +3,12 @@ const path = require("path");
 const { Readable } = require("stream");
 
 const app = express();
-// Allow requests from local file:// HTML files on Chromebooks
+const PORT = process.env.PORT || 3000;
+
+const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || "";
+const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET || "";
+
+// Allow requests from your Cloudflare Worker and local file:// HTML files
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -11,11 +16,6 @@ app.use((req, res, next) => {
   if (req.method === "OPTIONS") return res.sendStatus(200);
   next();
 });
-
-const PORT = process.env.PORT || 3000;
-
-const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || "";
-const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET || "";
 
 app.use(express.static(path.join(__dirname, "public")));
 
@@ -70,7 +70,7 @@ app.get("/api/search", async (req, res) => {
   }
 });
 
-// 2. Import ANY Public Spotify Playlist URL into Player (Supports 100+ songs, no login)
+// 2. Import ANY Public Spotify Playlist URL (Supports 100+ songs, no login)
 app.get("/api/spotify-playlist", async (req, res) => {
   const url = req.query.url || "";
   const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
@@ -115,65 +115,7 @@ app.get("/api/spotify-playlist", async (req, res) => {
   }
 });
 
-// 3. Direct Link-to-CSV File Download (Bypasses Chromebook blob download blocks)
-app.get("/api/export-csv", async (req, res) => {
-  const url = req.query.url || "";
-  const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
-  if (!match) return res.status(400).send("Invalid Spotify playlist link");
-
-  try {
-    const token = await getAppSpotifyToken();
-    const playlistId = match[1];
-
-    const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    const meta = await metaRes.json();
-    if (!metaRes.ok) return res.status(400).send(meta.error?.message || "Playlist must be Public");
-
-    let nextUrl = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100`;
-    const rows = ['"Track Name","Artist Name(s)","Album Name"'];
-
-    while (nextUrl) {
-      const pageRes = await fetch(nextUrl, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const pageData = await pageRes.json();
-      if (!pageRes.ok) break;
-
-      for (const item of pageData.items || []) {
-        const t = item.track;
-        if (!t || !t.name) continue;
-        const cols = [
-          t.name,
-          (t.artists || []).map(a => a.name).join(", "),
-          t.album?.name || ""
-        ].map(v => `"${String(v).replace(/"/g, '""')}"`);
-        rows.push(cols.join(","));
-      }
-      nextUrl = pageData.next;
-    }
-
-    const safeName = (meta.name || "playlist").replace(/[^a-z0-9]/gi, "_");
-    res.setHeader("Content-Type", "text/csv; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="${safeName}.csv"`);
-    res.send(rows.join("\n"));
-  } catch (err) {
-    res.status(500).send("Failed to export CSV: " + err.message);
-  }
-});
-
-// 4. Server-side POST fallback to download active library/search view as .CSV
-app.use(express.urlencoded({ extended: true, limit: "5mb" }));
-app.post("/api/download-csv", (req, res) => {
-  const name = (req.body.name || "playlist").replace(/[^a-z0-9]/gi, "_");
-  const csvContent = req.body.csv || "";
-  res.setHeader("Content-Type", "text/csv; charset=utf-8");
-  res.setHeader("Content-Disposition", `attachment; filename="${name}.csv"`);
-  res.send(csvContent);
-});
-
-// 5. Reliable Audio Stream Relay (Piped API fallback chain)
+// 3. Reliable Audio Stream Relay (Piped API fallback chain)
 const PIPED_INSTANCES = [
   "https://pipedapi.kavin.rocks",
   "https://pipedapi.adminforge.de",
