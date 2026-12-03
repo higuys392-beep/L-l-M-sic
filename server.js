@@ -49,7 +49,7 @@ async function getAppSpotifyToken() {
   return cachedToken;
 }
 
-// 1. Search Tracks (Spotify + SoundCloud fallback)
+// 1. Live Track Search (Spotify catalog, limit <= 10 per Feb 2026 Spotify Web API rules)
 app.get("/api/search", async (req, res) => {
   const q = (req.query.q || "").trim();
   if (!q) return res.json({ tracks: [] });
@@ -57,7 +57,7 @@ app.get("/api/search", async (req, res) => {
   try {
     const token = await getAppSpotifyToken();
     const apiRes = await fetch(
-      `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=25`,
+      `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=10`,
       { headers: { Authorization: `Bearer ${token}` } }
     );
     const data = await apiRes.json();
@@ -74,54 +74,110 @@ app.get("/api/search", async (req, res) => {
   }
 });
 
-// 2. Import ANY Public Spotify OR SoundCloud Playlist URL
+// 2. Import ANY Public Spotify OR SoundCloud Playlist / Set / Track
 app.get("/api/playlist", async (req, res) => {
   const url = (req.query.url || "").trim();
   if (!url) return res.status(400).json({ error: "Missing playlist URL" });
 
   try {
-    // --- SOUNDCLOUD PLAYLIST / SET ---
+    // --- SOUNDCLOUD PLAYLIST / SET / TRACK (with stub track hydration) ---
     if (url.includes("soundcloud.com")) {
-      const playlist = await soundcloud.playlists.get(url);
-      const tracks = (playlist.tracks || [])
-        .filter(t => t && t.title)
-        .map(t => ({
-          title: t.title,
-          artist: t.user?.username || "SoundCloud Artist",
-          album: playlist.title || "SoundCloud",
-          cover: t.artwork_url ? t.artwork_url.replace("-large", "-t300x300") : "",
-          scUrl: t.permalink_url || ""
-        }));
+      let cleanUrl = url;
+      if (url.includes("on.soundcloud.com")) {
+        const redirectRes = await fetch(url, { redirect: "follow" });
+        cleanUrl = redirectRes.url;
+      }
+
+      if (!cleanUrl.includes("/sets/")) {
+        const single = await soundcloud.tracks.get(cleanUrl);
+        return res.json({
+          name: single.title || "SoundCloud Track",
+          tracks: [{
+            title: single.title || "Unknown Track",
+            artist: single.user?.username || "SoundCloud Artist",
+            album: "SoundCloud",
+            cover: single.artwork_url ? single.artwork_url.replace("-large", "-t300x300") : "",
+            scUrl: single.permalink_url || cleanUrl
+          }]
+        });
+      }
+
+      const playlist = await soundcloud.playlists.get(cleanUrl);
+      const rawTracks = playlist.tracks || [];
+      const hydratedTracks = [];
+
+      for (const item of rawTracks) {
+        if (!item) continue;
+        if (item.title) {
+          hydratedTracks.push(item);
+        } else if (item.id) {
+          try {
+            const fullTrack = await soundcloud.tracks.get(item.id);
+            if (fullTrack && fullTrack.title) hydratedTracks.push(fullTrack);
+          } catch (e) {}
+        }
+      }
+
+      const tracks = hydratedTracks.map(t => ({
+        title: t.title,
+        artist: t.user?.username || "SoundCloud Artist",
+        album: playlist.title || "SoundCloud",
+        cover: t.artwork_url ? t.artwork_url.replace("-large", "-t300x300") : "",
+        scUrl: t.permalink_url || ""
+      }));
 
       return res.json({ name: playlist.title || "SoundCloud Playlist", tracks });
     }
 
-    // --- SPOTIFY PLAYLIST ---
+    // --- SPOTIFY PLAYLIST (Embed JSON extraction + /items API fallback) ---
     const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
     if (!match) return res.status(400).json({ error: "Paste a valid Spotify or SoundCloud playlist link" });
 
-    const token = await getAppSpotifyToken();
     const playlistId = match[1];
+    let playlistName = "Imported Playlist";
+    let tracks = [];
 
-    const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name,tracks(total)`, {
-      headers: { Authorization: `Bearer ${token}` }
-    });
-    const meta = await metaRes.json();
-    if (!metaRes.ok) throw new Error(meta.error?.message || "Playlist must be set to Public");
+    // Method 1: Public Spotify embed payload (bypasses Feb 2026 Client Credentials playlist restriction)
+    try {
+      const embedRes = await fetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
+        }
+      });
+      const html = await embedRes.text();
+      const nextDataMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
 
-    const total = meta.tracks?.total || 100;
-    const tracks = [];
+      if (nextDataMatch) {
+        const nextData = JSON.parse(nextDataMatch[1]);
+        const entity = nextData?.props?.pageProps?.state?.data?.entity;
+        if (entity?.name) playlistName = entity.name;
 
-    for (let offset = 0; offset < total; offset += 100) {
-      const pageRes = await fetch(
-        `https://api.spotify.com/v1/playlists/${playlistId}/tracks?offset=${offset}&limit=100`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      const pageData = await pageRes.json();
-      if (!pageRes.ok || !pageData.items) break;
+        const trackList = entity?.trackList || [];
+        tracks = trackList
+          .filter(t => t && (t.title || t.name))
+          .map(t => ({
+            title: t.title || t.name,
+            artist: t.subtitle || (t.artists || []).map(a => a.name).join(", ") || "Unknown Artist",
+            album: playlistName,
+            cover: t.images?.[0]?.url || entity?.coverArt?.sources?.[0]?.url || "",
+            scUrl: ""
+          }));
+      }
+    } catch (e) {}
 
-      for (const item of pageData.items) {
-        const t = item.track;
+    // Method 2: Fallback to Spotify Web API (/items endpoint)
+    if (tracks.length === 0) {
+      const token = await getAppSpotifyToken();
+      const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const meta = await metaRes.json();
+      if (!metaRes.ok) throw new Error(meta.error?.message || "Playlist must be set to Public");
+      if (meta.name) playlistName = meta.name;
+
+      const inlineItems = meta.items?.items || meta.tracks?.items || [];
+      for (const entry of inlineItems) {
+        const t = entry.item || entry.track;
         if (!t || !t.name) continue;
         tracks.push({
           title: t.name,
@@ -131,20 +187,45 @@ app.get("/api/playlist", async (req, res) => {
           scUrl: ""
         });
       }
+
+      const total = meta.items?.total || meta.tracks?.total || tracks.length;
+      for (let offset = tracks.length; offset < total; offset += 50) {
+        const pageRes = await fetch(
+          `https://api.spotify.com/v1/playlists/${playlistId}/items?offset=${offset}&limit=50`,
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!pageRes.ok) break;
+        const pageData = await pageRes.json();
+        for (const entry of pageData.items || []) {
+          const t = entry.item || entry.track;
+          if (!t || !t.name) continue;
+          tracks.push({
+            title: t.name,
+            artist: (t.artists || []).map(a => a.name).join(", "),
+            album: t.album?.name || "",
+            cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || "",
+            scUrl: ""
+          });
+        }
+      }
     }
 
-    res.json({ name: meta.name || "Imported Playlist", tracks });
+    if (tracks.length === 0) {
+      throw new Error("Could not extract songs—make sure the playlist is Public and not Private or Blend.");
+    }
+
+    res.json({ name: playlistName, tracks });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// Keep old route working too so existing HTML files don't break
+// Keep legacy route working
 app.get("/api/spotify-playlist", (req, res) => {
   res.redirect(307, `/api/playlist?url=${encodeURIComponent(req.query.url || "")}`);
 });
 
-// 3. Audio Stream Relay (Direct SoundCloud stream OR Piped/Invidious fallback)
+// 3. Audio Stream Relay (Direct SoundCloud stream -> SoundCloud catalog -> Piped/Invidious fallback)
 const PIPED_INSTANCES = [
   "https://pipedapi.kavin.rocks",
   "https://pipedapi.adminforge.de",
@@ -198,7 +279,7 @@ app.get("/api/stream", async (req, res) => {
 
     if (!query) return res.status(400).send("Missing query");
 
-    // B. Search SoundCloud directly as a super-reliable audio source first!
+    // B. Search SoundCloud catalog first for fast, reliable streaming
     try {
       const scSearch = await soundcloud.tracks.search({ q: query, limit: 1 });
       const firstSc = scSearch.collection?.[0];
