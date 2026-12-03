@@ -174,15 +174,9 @@
     <div id="statusLabel" style="font-size: 0.8rem; color: var(--text-muted); width: 150px; text-align: right;">Idle</div>
   </footer>
 
-  <!-- Points directly to your Render backend so this works from a local file -->
-  <form id="csvDownloadForm" method="POST" action="https://lil-music.onrender.com/api/download-csv" style="display:none;">
-    <input type="hidden" name="name" id="csvFormName" />
-    <input type="hidden" name="csv" id="csvFormContent" />
-  </form>
-
   <script>
-    // Your live Render backend URL
-    const API_BASE = "https://lil-music.onrender.com";
+    // PASTE YOUR CLOUDFLARE WORKER URL BELOW (no trailing slash)
+    const API_BASE = "https://lil-music-proxy.higuys392.workers.dev/";
 
     const audio = document.getElementById("audio");
     const statusLabel = document.getElementById("statusLabel");
@@ -263,6 +257,18 @@
       });
     }
 
+    // Saves CSV locally without opening any tab or leaving the page
+    function saveLocalCsv(filename, rows) {
+      const csvString = rows.join("\n");
+      const dataUri = "data:text/csv;charset=utf-8," + encodeURIComponent(csvString);
+      const a = document.createElement("a");
+      a.href = dataUri;
+      a.download = `${filename.replace(/[^a-z0-9]/gi, "_")}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
     async function runSearch() {
       const q = document.getElementById("globalSearchInput").value.trim();
       if (!q) return;
@@ -278,15 +284,16 @@
         render();
         statusLabel.textContent = `Found ${activeViewTracks.length} songs`;
       } catch (err) {
-        statusLabel.textContent = "Server waking up...";
-        alert("Could not reach server (it may be waking up—wait 30 seconds and try again): " + err.message);
+        statusLabel.textContent = "Server error";
+        alert("Could not reach server: " + err.message);
       }
     }
 
     document.getElementById("globalSearchBtn").onclick = runSearch;
     document.getElementById("globalSearchInput").onkeydown = (e) => { if (e.key === "Enter") runSearch(); };
 
-    document.getElementById("importPublicBtn").onclick = async () => {
+    document.getElementById("importPublicBtn").onclick = async (e) => {
+      e.preventDefault();
       const input = document.getElementById("publicLinkInput");
       const url = input.value.trim();
       if (!url) return;
@@ -312,15 +319,41 @@
       }
     };
 
-    document.getElementById("directCsvLinkBtn").onclick = () => {
+    document.getElementById("directCsvLinkBtn").onclick = async (e) => {
+      e.preventDefault();
       const url = document.getElementById("publicLinkInput").value.trim();
       if (!url) {
         alert("Paste a public Spotify playlist link first.");
         return;
       }
-      statusLabel.textContent = "Generating CSV...";
-      window.open(`${API_BASE}/api/export-csv?url=${encodeURIComponent(url)}`, "_blank");
-      setTimeout(() => { statusLabel.textContent = "CSV Downloaded"; }, 1500);
+      statusLabel.textContent = "Fetching playlist...";
+      try {
+        const res = await fetch(`${API_BASE}/api/spotify-playlist?url=${encodeURIComponent(url)}`);
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Failed to fetch playlist");
+
+        const rows = ['"Track Name","Artist Name(s)","Album Name"'];
+        data.tracks.forEach(t => {
+          rows.push([t.title, t.artist, t.album || ""].map(v => `"${String(v).replace(/"/g, '""')}"`).join(","));
+        });
+
+        saveLocalCsv(data.name || "playlist", rows);
+        statusLabel.textContent = `Saved ${data.tracks.length} songs!`;
+      } catch (err) {
+        statusLabel.textContent = "Error";
+        alert("Could not get CSV: " + err.message);
+      }
+    };
+
+    document.getElementById("downloadCsvBtn").onclick = (e) => {
+      e.preventDefault();
+      if (!activeViewTracks.length) return;
+      const rows = ['"Track Name","Artist Name(s)","Album Name"'];
+      activeViewTracks.forEach(t => {
+        rows.push([t.title, t.artist, t.album || ""].map(v => `"${String(v).replace(/"/g, '""')}"`).join(","));
+      });
+      saveLocalCsv(activeViewName, rows);
+      statusLabel.textContent = "CSV Saved!";
     };
 
     function playTrack(i) {
@@ -354,17 +387,6 @@
     document.getElementById("prevBtn").onclick = () => { if (currentIdx > 0) playTrack(currentIdx - 1); };
     document.getElementById("nextBtn").onclick = () => { if (currentIdx + 1 < activeViewTracks.length) playTrack(currentIdx + 1); };
     document.getElementById("filterInput").oninput = render;
-
-    document.getElementById("downloadCsvBtn").onclick = () => {
-      if (!activeViewTracks.length) return;
-      const rows = ['"Track Name","Artist Name(s)","Album Name"'];
-      activeViewTracks.forEach(t => {
-        rows.push([t.title, t.artist, t.album || ""].map(v => `"${String(v).replace(/"/g, '""')}"`).join(","));
-      });
-      document.getElementById("csvFormName").value = activeViewName;
-      document.getElementById("csvFormContent").value = rows.join("\n");
-      document.getElementById("csvDownloadForm").submit();
-    };
 
     document.getElementById("csvInput").onchange = (e) => {
       const file = e.target.files[0];
