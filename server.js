@@ -225,20 +225,7 @@ app.get("/api/spotify-playlist", (req, res) => {
   res.redirect(307, `/api/playlist?url=${encodeURIComponent(req.query.url || "")}`);
 });
 
-// 3. Fast Parallel Audio Stream Relay (SoundCloud Full Tracks + Parallel Invidious/Piped Race)
-const PIPED_INSTANCES = [
-  "https://pipedapi.kavin.rocks",
-  "https://pipedapi.adminforge.de",
-  "https://api.piped.private.coffee",
-  "https://pipedapi.leptons.xyz"
-];
-
-const INVIDIOUS_INSTANCES = [
-  "https://invidious.nerdvpn.de",
-  "https://inv.nadeko.net",
-  "https://invidious.privacyredirect.com"
-];
-
+// 3. Resilient Audio Stream Relay (SoundCloud Progressive -> Deezer Direct CDN)
 async function pipeAudioUrl(audioUrl, mimeType, req, res) {
   const headers = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -249,7 +236,7 @@ async function pipeAudioUrl(audioUrl, mimeType, req, res) {
   if (!audioFetch.ok && audioFetch.status !== 206) return false;
 
   res.status(audioFetch.status);
-  res.setHeader("Content-Type", mimeType || "audio/mp4");
+  res.setHeader("Content-Type", mimeType || "audio/mpeg");
   if (audioFetch.headers.get("content-length")) {
     res.setHeader("Content-Length", audioFetch.headers.get("content-length"));
   }
@@ -262,33 +249,6 @@ async function pipeAudioUrl(audioUrl, mimeType, req, res) {
   return true;
 }
 
-async function resolveFastestYouTubeAudio(videoId) {
-  const tasks = [
-    ...INVIDIOUS_INSTANCES.map(async (instance) => {
-      const r = await fetch(`${instance}/api/v1/videos/${videoId}`, { signal: AbortSignal.timeout(5000) });
-      if (!r.ok) throw new Error("fail");
-      const data = await r.json();
-      const formats = (data.adaptiveFormats || [])
-        .filter(f => f.type?.startsWith("audio/"))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      const best = formats.find(f => f.type?.includes("mp4")) || formats[0];
-      if (!best?.url) throw new Error("no url");
-      return { url: best.url, mimeType: best.type.split(";")[0] };
-    }),
-    ...PIPED_INSTANCES.map(async (instance) => {
-      const r = await fetch(`${instance}/streams/${videoId}`, { signal: AbortSignal.timeout(5000) });
-      if (!r.ok) throw new Error("fail");
-      const data = await r.json();
-      const streams = (data.audioStreams || []).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      const best = streams.find(s => s.mimeType?.includes("mp4") || s.mimeType?.includes("m4a")) || streams[0];
-      if (!best?.url) throw new Error("no url");
-      return { url: best.url, mimeType: best.mimeType };
-    })
-  ];
-
-  return Promise.any(tasks);
-}
-
 app.get("/api/stream", async (req, res) => {
   const query = (req.query.q || "").trim();
   const scUrl = (req.query.scUrl || "").trim();
@@ -296,43 +256,46 @@ app.get("/api/stream", async (req, res) => {
   try {
     // A. Direct SoundCloud stream if track came from SoundCloud
     if (scUrl) {
-      const scStream = await soundcloud.util.streamTrack(scUrl);
+      const scClient = new Soundcloud();
+      const scStream = await scClient.util.streamTrack(scUrl);
       res.setHeader("Content-Type", "audio/mpeg");
+      scStream.on("error", () => { if (!res.headersSent) res.status(502).end(); });
       scStream.pipe(res);
       return;
     }
 
     if (!query) return res.status(400).send("Missing query");
 
-    // B. Search SoundCloud for a full playable track (> 60s, skips 30s Go+ previews)
+    // B. Search SoundCloud for a full playable track (> 60s)
     try {
-      const scSearch = await soundcloud.tracks.search({ q: query, limit: 5 });
+      const scClient = new Soundcloud();
+      const scSearch = await scClient.tracks.search({ q: query, limit: 5 });
       const fullTrack = (scSearch.collection || []).find(
         t => t.permalink_url && t.policy === "ALLOW" && (t.duration || 0) > 60000
       );
       if (fullTrack) {
-        const scStream = await soundcloud.util.streamTrack(fullTrack.permalink_url);
+        const scStream = await scClient.util.streamTrack(fullTrack.permalink_url);
         res.setHeader("Content-Type", "audio/mpeg");
+        scStream.on("error", () => { if (!res.headersSent) res.status(502).end(); });
         scStream.pipe(res);
         return;
       }
     } catch (e) {}
 
-    // C. Parallel race across Invidious & Piped nodes
-    const searchResult = await yts(`${query} official audio`);
-    const video = searchResult.videos?.[0];
-    if (!video || !video.videoId) return res.status(404).send("Track not found");
+    // C. Direct Deezer CDN MP3 stream (reliable on cloud IPs, no API key needed)
+    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=1`);
+    const dzData = await dzRes.json();
+    const previewUrl = dzData.data?.[0]?.preview;
+    if (previewUrl && (await pipeAudioUrl(previewUrl, "audio/mpeg", req, res))) {
+      return;
+    }
 
-    const best = await resolveFastestYouTubeAudio(video.videoId);
-    if (await pipeAudioUrl(best.url, best.mimeType, req, res)) return;
-
-    res.status(502).send("Stream proxy failed");
+    res.status(502).send("No playable audio source found");
   } catch (err) {
-    res.status(502).send("Audio unavailable: " + err.message);
+    if (!res.headersSent) res.status(502).send("Audio unavailable: " + err.message);
   }
 });
 
 app.listen(PORT, () => {
   console.log(`Lïl Müsic running on port ${PORT}`);
 });
-
