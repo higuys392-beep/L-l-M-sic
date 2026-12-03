@@ -1,6 +1,8 @@
 const express = require("express");
 const path = require("path");
 const { Readable } = require("stream");
+const yts = require("yt-search");
+const { default: Soundcloud } = require("soundcloud.ts");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -8,7 +10,9 @@ const PORT = process.env.PORT || 3000;
 const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || "";
 const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET || "";
 
-// Allow requests from your Cloudflare Worker and local file:// HTML files
+// Auto-fetches a public SoundCloud client_id without needing an account
+const soundcloud = new Soundcloud();
+
 app.use((req, res, next) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -19,7 +23,6 @@ app.use((req, res, next) => {
 
 app.use(express.static(path.join(__dirname, "public")));
 
-// Cached app-only Spotify token (NO user login needed)
 let cachedToken = "";
 let tokenExpiresAt = 0;
 
@@ -46,7 +49,7 @@ async function getAppSpotifyToken() {
   return cachedToken;
 }
 
-// 1. Live Spotify-style Search (Songs & Artists, no login)
+// 1. Search Tracks (Spotify + SoundCloud fallback)
 app.get("/api/search", async (req, res) => {
   const q = (req.query.q || "").trim();
   if (!q) return res.json({ tracks: [] });
@@ -62,7 +65,8 @@ app.get("/api/search", async (req, res) => {
       title: t.name,
       artist: (t.artists || []).map(a => a.name).join(", "),
       album: t.album?.name || "",
-      cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || ""
+      cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || "",
+      scUrl: ""
     }));
     res.json({ tracks });
   } catch (err) {
@@ -70,43 +74,63 @@ app.get("/api/search", async (req, res) => {
   }
 });
 
-// 2. Import ANY Public Spotify Playlist URL (Supports 100+ songs, no login)
-app.get("/api/spotify-playlist", async (req, res) => {
-  const url = req.query.url || "";
-  const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
-  if (!match) return res.status(400).json({ error: "Invalid Spotify playlist link" });
+// 2. Import ANY Public Spotify OR SoundCloud Playlist URL
+app.get("/api/playlist", async (req, res) => {
+  const url = (req.query.url || "").trim();
+  if (!url) return res.status(400).json({ error: "Missing playlist URL" });
 
   try {
+    // --- SOUNDCLOUD PLAYLIST / SET ---
+    if (url.includes("soundcloud.com")) {
+      const playlist = await soundcloud.playlists.get(url);
+      const tracks = (playlist.tracks || [])
+        .filter(t => t && t.title)
+        .map(t => ({
+          title: t.title,
+          artist: t.user?.username || "SoundCloud Artist",
+          album: playlist.title || "SoundCloud",
+          cover: t.artwork_url ? t.artwork_url.replace("-large", "-t300x300") : "",
+          scUrl: t.permalink_url || ""
+        }));
+
+      return res.json({ name: playlist.title || "SoundCloud Playlist", tracks });
+    }
+
+    // --- SPOTIFY PLAYLIST ---
+    const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
+    if (!match) return res.status(400).json({ error: "Paste a valid Spotify or SoundCloud playlist link" });
+
     const token = await getAppSpotifyToken();
     const playlistId = match[1];
 
-    const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name`, {
+    const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}?fields=name,tracks(total)`, {
       headers: { Authorization: `Bearer ${token}` }
     });
     const meta = await metaRes.json();
     if (!metaRes.ok) throw new Error(meta.error?.message || "Playlist must be set to Public");
 
-    let nextUrl = `https://api.spotify.com/v1/playlists/${playlistId}/tracks?limit=100`;
+    const total = meta.tracks?.total || 100;
     const tracks = [];
 
-    while (nextUrl) {
-      const pageRes = await fetch(nextUrl, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
+    for (let offset = 0; offset < total; offset += 100) {
+      const pageRes = await fetch(
+        `https://api.spotify.com/v1/playlists/${playlistId}/tracks?offset=${offset}&limit=100`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
       const pageData = await pageRes.json();
-      if (!pageRes.ok) break;
+      if (!pageRes.ok || !pageData.items) break;
 
-      for (const item of pageData.items || []) {
+      for (const item of pageData.items) {
         const t = item.track;
         if (!t || !t.name) continue;
         tracks.push({
           title: t.name,
           artist: (t.artists || []).map(a => a.name).join(", "),
           album: t.album?.name || "",
-          cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || ""
+          cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || "",
+          scUrl: ""
         });
       }
-      nextUrl = pageData.next;
     }
 
     res.json({ name: meta.name || "Imported Playlist", tracks });
@@ -115,68 +139,124 @@ app.get("/api/spotify-playlist", async (req, res) => {
   }
 });
 
-// 3. Reliable Audio Stream Relay (Piped API fallback chain)
+// Keep old route working too so existing HTML files don't break
+app.get("/api/spotify-playlist", (req, res) => {
+  res.redirect(307, `/api/playlist?url=${encodeURIComponent(req.query.url || "")}`);
+});
+
+// 3. Audio Stream Relay (Direct SoundCloud stream OR Piped/Invidious fallback)
 const PIPED_INSTANCES = [
   "https://pipedapi.kavin.rocks",
   "https://pipedapi.adminforge.de",
   "https://api.piped.private.coffee",
-  "https://pipedapi.leptons.xyz"
+  "https://pipedapi.leptons.xyz",
+  "https://pipedapi.nosebs.ru"
 ];
+
+const INVIDIOUS_INSTANCES = [
+  "https://inv.nadeko.net",
+  "https://invidious.nerdvpn.de",
+  "https://invidious.privacyredirect.com",
+  "https://yewtu.be"
+];
+
+async function pipeAudioUrl(audioUrl, mimeType, req, res) {
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+  };
+  if (req.headers.range) headers.Range = req.headers.range;
+
+  const audioFetch = await fetch(audioUrl, { headers, signal: AbortSignal.timeout(8000) });
+  if (!audioFetch.ok && audioFetch.status !== 206) return false;
+
+  res.status(audioFetch.status);
+  res.setHeader("Content-Type", mimeType || "audio/mp4");
+  if (audioFetch.headers.get("content-length")) {
+    res.setHeader("Content-Length", audioFetch.headers.get("content-length"));
+  }
+  if (audioFetch.headers.get("content-range")) {
+    res.setHeader("Content-Range", audioFetch.headers.get("content-range"));
+  }
+  res.setHeader("Accept-Ranges", "bytes");
+
+  Readable.fromWeb(audioFetch.body).pipe(res);
+  return true;
+}
 
 app.get("/api/stream", async (req, res) => {
   const query = (req.query.q || "").trim();
-  if (!query) return res.status(400).send("Missing query");
+  const scUrl = (req.query.scUrl || "").trim();
 
-  for (const instance of PIPED_INSTANCES) {
-    try {
-      const searchRes = await fetch(
-        `${instance}/search?q=${encodeURIComponent(query + " audio")}&filter=music_songs`,
-        { signal: AbortSignal.timeout(5000) }
-      );
-      if (!searchRes.ok) continue;
-
-      const searchData = await searchRes.json();
-      const first = (searchData.items || []).find(i => i.url && i.url.includes("/watch?v="));
-      if (!first) continue;
-
-      const videoId = first.url.split("v=")[1]?.split("&")[0];
-      if (!videoId) continue;
-
-      const streamRes = await fetch(`${instance}/streams/${videoId}`, {
-        signal: AbortSignal.timeout(5000)
-      });
-      if (!streamRes.ok) continue;
-
-      const streamData = await streamRes.json();
-      const audioStreams = (streamData.audioStreams || []).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      const bestAudio = audioStreams.find(s => s.mimeType?.includes("mp4") || s.mimeType?.includes("m4a")) || audioStreams[0];
-
-      if (!bestAudio || !bestAudio.url) continue;
-
-      const audioFetch = await fetch(bestAudio.url, {
-        headers: req.headers.range ? { Range: req.headers.range } : {}
-      });
-
-      if (!audioFetch.ok && audioFetch.status !== 206) continue;
-
-      res.status(audioFetch.status);
-      res.setHeader("Content-Type", bestAudio.mimeType || "audio/mp4");
-      if (audioFetch.headers.get("content-length")) {
-        res.setHeader("Content-Length", audioFetch.headers.get("content-length"));
-      }
-      if (audioFetch.headers.get("content-range")) {
-        res.setHeader("Content-Range", audioFetch.headers.get("content-range"));
-      }
-      res.setHeader("Accept-Ranges", "bytes");
-
-      Readable.fromWeb(audioFetch.body).pipe(res);
+  try {
+    // A. Direct SoundCloud stream if track came from SoundCloud
+    if (scUrl) {
+      const scStream = await soundcloud.util.streamTrack(scUrl);
+      res.setHeader("Content-Type", "audio/mpeg");
+      scStream.pipe(res);
       return;
-    } catch (err) {
-      // Try next Piped node
     }
-  }
 
-  res.status(502).send("No audio stream available right now");
+    if (!query) return res.status(400).send("Missing query");
+
+    // B. Search SoundCloud directly as a super-reliable audio source first!
+    try {
+      const scSearch = await soundcloud.tracks.search({ q: query, limit: 1 });
+      const firstSc = scSearch.collection?.[0];
+      if (firstSc && firstSc.permalink_url && firstSc.access === "playable") {
+        const scStream = await soundcloud.util.streamTrack(firstSc.permalink_url);
+        res.setHeader("Content-Type", "audio/mpeg");
+        scStream.pipe(res);
+        return;
+      }
+    } catch (e) {}
+
+    // C. Fallback to YouTube via Piped & Invidious nodes
+    const searchResult = await yts(`${query} official audio`);
+    const video = searchResult.videos?.[0];
+    if (!video || !video.videoId) return res.status(404).send("Track not found");
+
+    const videoId = video.videoId;
+
+    for (const instance of PIPED_INSTANCES) {
+      try {
+        const streamRes = await fetch(`${instance}/streams/${videoId}`, {
+          signal: AbortSignal.timeout(4500)
+        });
+        if (!streamRes.ok) continue;
+
+        const streamData = await streamRes.json();
+        const audioStreams = (streamData.audioStreams || []).sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        const best = audioStreams.find(s => s.mimeType?.includes("mp4") || s.mimeType?.includes("m4a")) || audioStreams[0];
+
+        if (best?.url && (await pipeAudioUrl(best.url, best.mimeType, req, res))) {
+          return;
+        }
+      } catch (e) {}
+    }
+
+    for (const instance of INVIDIOUS_INSTANCES) {
+      try {
+        const invRes = await fetch(`${instance}/api/v1/videos/${videoId}`, {
+          signal: AbortSignal.timeout(4500)
+        });
+        if (!invRes.ok) continue;
+
+        const invData = await invRes.json();
+        const formats = (invData.adaptiveFormats || [])
+          .filter(f => f.type?.startsWith("audio/"))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        const best = formats.find(f => f.type?.includes("mp4")) || formats[0];
+
+        if (best?.url && (await pipeAudioUrl(best.url, best.type.split(";")[0], req, res))) {
+          return;
+        }
+      } catch (e) {}
+    }
+
+    res.status(502).send("All audio relays are currently busy");
+  } catch (err) {
+    res.status(500).send(err.message);
+  }
 });
 
 app.listen(PORT, () => {
