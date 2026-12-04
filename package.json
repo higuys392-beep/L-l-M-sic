@@ -1,13 +1,14 @@
 {
   "name": "lil-music",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
+    "@distube/ytdl-core": "^4.16.12",
     "express": "^4.19.2",
-    "yt-search": "^2.12.1",
-    "soundcloud.ts": "^0.6.4"
+    "soundcloud.ts": "^0.6.4",
+    "yt-search": "^2.12.1"
   }
 }
