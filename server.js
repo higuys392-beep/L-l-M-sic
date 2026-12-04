@@ -50,7 +50,52 @@ async function getAppSpotifyToken() {
   return cachedToken;
 }
 
-// Relevance scorer so exact songs always rank at the very top
+// Helper: Normalize mobile m.soundcloud.com & on.soundcloud.com links to desktop https://soundcloud.com/...
+async function normalizeSoundCloudUrl(rawUrl) {
+  let cleanUrl = rawUrl.split("?")[0].trim();
+
+  if (cleanUrl.includes("on.soundcloud.com")) {
+    const redirectRes = await fetch(cleanUrl, {
+      redirect: "follow",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"
+      }
+    });
+    cleanUrl = redirectRes.url.split("?")[0];
+  }
+
+  // Convert m.soundcloud.com -> soundcloud.com so desktop hydration & API-v2 resolve work
+  cleanUrl = cleanUrl.replace(/^https?:\/\/(m|mobile)\.soundcloud\.com/i, "https://soundcloud.com");
+  return cleanUrl;
+}
+
+// Helper: Scrape a working SoundCloud API-v2 client_id automatically (cached 1 hour)
+let cachedScClientId = process.env.SOUNDCLOUD_CLIENT_ID || "";
+let scClientIdExpires = 0;
+
+async function getSoundCloudClientId() {
+  if (cachedScClientId && Date.now() < scClientIdExpires) return cachedScClientId;
+  try {
+    const homeRes = await fetch("https://soundcloud.com", {
+      headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" }
+    });
+    const html = await homeRes.text();
+    const scriptUrls = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map(m => m[0]);
+    for (const jsUrl of scriptUrls.slice(-4)) {
+      const jsRes = await fetch(jsUrl);
+      const jsText = await jsRes.text();
+      const idMatch = jsText.match(/client_id\s*:\s*"([a-zA-Z0-9]{32})"/);
+      if (idMatch) {
+        cachedScClientId = idMatch[1];
+        scClientIdExpires = Date.now() + 3600 * 1000;
+        return cachedScClientId;
+      }
+    }
+  } catch {}
+  return cachedScClientId;
+}
+
+// Relevance scorer so exact songs always rank at the top
 function scoreTrack(track, query) {
   const q = query.toLowerCase().trim();
   const qWords = q.split(/\s+/).filter(Boolean);
@@ -59,11 +104,9 @@ function scoreTrack(track, query) {
   const full = `${title} ${artist}`;
 
   let score = 0;
-
   if (title === q) score += 120;
   else if (title.startsWith(q)) score += 85;
   else if (title.includes(q)) score += 60;
-
   if (full.includes(q)) score += 50;
 
   let matchedWords = 0;
@@ -82,17 +125,15 @@ function scoreTrack(track, query) {
   for (const nw of noiseWords) {
     if (title.includes(nw) && !q.includes(nw)) score -= 45;
   }
-
   return score;
 }
 
-// 1. Relevance-Ranked Multi-Source Search (Spotify + Deezer Catalog + YouTube + SoundCloud)
+// 1. Relevance-Ranked Multi-Source Search
 app.get("/api/search", async (req, res) => {
   const q = (req.query.q || "").trim();
   if (!q) return res.json({ tracks: [] });
 
   const [spotifyTracks, deezerTracks, ytTracks, scTracks] = await Promise.all([
-    // Source A: Spotify Official Catalog
     (async () => {
       try {
         const token = await getAppSpotifyToken();
@@ -110,12 +151,9 @@ app.get("/api/search", async (req, res) => {
           ytUrl: "",
           source: "Spotify"
         }));
-      } catch {
-        return [];
-      }
+      } catch { return []; }
     })(),
 
-    // Source B: Deezer Official Music Catalog
     (async () => {
       try {
         const dzRes = await fetch(
@@ -132,12 +170,9 @@ app.get("/api/search", async (req, res) => {
           ytUrl: "",
           source: "Catalog"
         }));
-      } catch {
-        return [];
-      }
+      } catch { return []; }
     })(),
 
-    // Source C: YouTube Music / Official Audio Uploads
     (async () => {
       try {
         const searchResult = await yts(q);
@@ -165,12 +200,9 @@ app.get("/api/search", async (req, res) => {
               source: "YouTube"
             };
           });
-      } catch {
-        return [];
-      }
+      } catch { return []; }
     })(),
 
-    // Source D: SoundCloud Full-Length Tracks
     (async () => {
       try {
         const scSearch = await soundcloud.tracks.search({ q, limit: 12 });
@@ -186,9 +218,7 @@ app.get("/api/search", async (req, res) => {
             ytUrl: "",
             source: "SoundCloud"
           }));
-      } catch {
-        return [];
-      }
+      } catch { return []; }
     })()
   ]);
 
@@ -217,28 +247,87 @@ app.get("/api/search", async (req, res) => {
   res.json({ tracks: deduped.slice(0, 25) });
 });
 
-// 2. Import Public Spotify OR SoundCloud Playlist / Set / Track
+// 2. Import Public Spotify OR SoundCloud Playlist / Set / Track (supports m.soundcloud.com)
 app.get("/api/playlist", async (req, res) => {
   const url = (req.query.url || "").trim();
   if (!url) return res.status(400).json({ error: "Missing playlist URL" });
 
   try {
-    // --- SOUNDCLOUD PLAYLIST / SET / TRACK (with short-link & hydration extraction) ---
     if (url.includes("soundcloud.com")) {
-      let cleanUrl = url.split("?")[0].trim();
+      const cleanUrl = await normalizeSoundCloudUrl(url);
 
-      // Resolve on.soundcloud.com share links cleanly
-      if (cleanUrl.includes("on.soundcloud.com")) {
-        const redirectRes = await fetch(cleanUrl, {
-          redirect: "follow",
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"
+      // Method A: Direct SoundCloud API-v2 /resolve + bulk /tracks?ids=... (fastest & works for mobile links)
+      try {
+        const scClientId = await getSoundCloudClientId();
+        if (scClientId) {
+          const resolveRes = await fetch(
+            `https://api-v2.soundcloud.com/resolve?url=${encodeURIComponent(cleanUrl)}&client_id=${scClientId}`,
+            { headers: { "User-Agent": "Mozilla/5.0" } }
+          );
+          if (resolveRes.ok) {
+            const resolved = await resolveRes.json();
+
+            if (resolved.kind === "track") {
+              return res.json({
+                name: resolved.title || "SoundCloud Track",
+                tracks: [{
+                  title: resolved.title || "Unknown Track",
+                  artist: resolved.user?.username || "SoundCloud Artist",
+                  album: "SoundCloud",
+                  cover: resolved.artwork_url ? resolved.artwork_url.replace("-large", "-t300x300") : "",
+                  scUrl: resolved.permalink_url || cleanUrl,
+                  ytUrl: ""
+                }]
+              });
+            }
+
+            if (resolved.kind === "playlist" && Array.isArray(resolved.tracks)) {
+              const trackMap = new Map();
+              const missingIds = [];
+
+              for (const t of resolved.tracks) {
+                if (t && t.title) trackMap.set(t.id, t);
+                else if (t && t.id) missingIds.push(t.id);
+              }
+
+              // Fetch up to 50 stub tracks per API call
+              for (let i = 0; i < missingIds.length; i += 50) {
+                const chunk = missingIds.slice(i, i + 50).join(",");
+                const bulkRes = await fetch(
+                  `https://api-v2.soundcloud.com/tracks?ids=${chunk}&client_id=${scClientId}`
+                );
+                if (bulkRes.ok) {
+                  const fullList = await bulkRes.json();
+                  for (const item of fullList) {
+                    if (item && item.id) trackMap.set(item.id, item);
+                  }
+                }
+              }
+
+              const orderedTracks = resolved.tracks
+                .map(t => trackMap.get(t.id))
+                .filter(t => t && t.title)
+                .map(t => ({
+                  title: t.title,
+                  artist: t.user?.username || "SoundCloud Artist",
+                  album: resolved.title || "SoundCloud",
+                  cover: t.artwork_url ? t.artwork_url.replace("-large", "-t300x300") : "",
+                  scUrl: t.permalink_url || "",
+                  ytUrl: ""
+                }));
+
+              if (orderedTracks.length > 0) {
+                return res.json({
+                  name: resolved.title || "SoundCloud Playlist",
+                  tracks: orderedTracks
+                });
+              }
+            }
           }
-        });
-        cleanUrl = redirectRes.url.split("?")[0];
-      }
+        }
+      } catch {}
 
-      // Fast path: Extract SoundCloud's embedded hydration JSON directly from the page
+      // Method B: Desktop HTML window.__sc_hydration extraction
       try {
         const pageRes = await fetch(cleanUrl, {
           headers: {
@@ -268,24 +357,13 @@ app.get("/api/playlist", async (req, res) => {
 
           if (playlistObj && Array.isArray(playlistObj.tracks)) {
             const hydrated = [];
-            const missingIds = [];
-
             for (const t of playlistObj.tracks) {
               if (t && t.title) hydrated.push(t);
-              else if (t && t.id) missingIds.push(t.id);
-            }
-
-            // Batch-fetch any remaining stub track IDs in parallel (chunks of 10)
-            for (let i = 0; i < missingIds.length; i += 10) {
-              const batch = missingIds.slice(i, i + 10);
-              const results = await Promise.all(
-                batch.map(id => soundcloud.tracks.get(id).catch(() => null))
-              );
-              for (const r of results) {
-                if (r && r.title) hydrated.push(r);
+              else if (t && t.id) {
+                const full = await soundcloud.tracks.get(t.id).catch(() => null);
+                if (full && full.title) hydrated.push(full);
               }
             }
-
             if (hydrated.length > 0) {
               return res.json({
                 name: playlistObj.title || "SoundCloud Playlist",
@@ -303,7 +381,7 @@ app.get("/api/playlist", async (req, res) => {
         }
       } catch {}
 
-      // Fallback to soundcloud.ts library
+      // Method C: soundcloud.ts fallback on normalized desktop URL
       if (!cleanUrl.includes("/sets/")) {
         const single = await soundcloud.tracks.get(cleanUrl);
         return res.json({
@@ -322,32 +400,26 @@ app.get("/api/playlist", async (req, res) => {
       const playlist = await soundcloud.playlists.get(cleanUrl);
       const rawTracks = playlist.tracks || [];
       const hydratedTracks = [];
-
-      for (let i = 0; i < rawTracks.length; i += 10) {
-        const batch = rawTracks.slice(i, i + 10);
-        const resolved = await Promise.all(
-          batch.map(async item => {
-            if (!item) return null;
-            if (item.title) return item;
-            if (item.id) return await soundcloud.tracks.get(item.id).catch(() => null);
-            return null;
-          })
-        );
-        for (const r of resolved) {
-          if (r && r.title) hydratedTracks.push(r);
+      for (const item of rawTracks) {
+        if (!item) continue;
+        if (item.title) hydratedTracks.push(item);
+        else if (item.id) {
+          const full = await soundcloud.tracks.get(item.id).catch(() => null);
+          if (full && full.title) hydratedTracks.push(full);
         }
       }
 
-      const tracks = hydratedTracks.map(t => ({
-        title: t.title,
-        artist: t.user?.username || "SoundCloud Artist",
-        album: playlist.title || "SoundCloud",
-        cover: t.artwork_url ? t.artwork_url.replace("-large", "-t300x300") : "",
-        scUrl: t.permalink_url || "",
-        ytUrl: ""
-      }));
-
-      return res.json({ name: playlist.title || "SoundCloud Playlist", tracks });
+      return res.json({
+        name: playlist.title || "SoundCloud Playlist",
+        tracks: hydratedTracks.map(t => ({
+          title: t.title,
+          artist: t.user?.username || "SoundCloud Artist",
+          album: playlist.title || "SoundCloud",
+          cover: t.artwork_url ? t.artwork_url.replace("-large", "-t300x300") : "",
+          scUrl: t.permalink_url || "",
+          ytUrl: ""
+        }))
+      });
     }
 
     // --- SPOTIFY PLAYLIST ---
@@ -446,7 +518,7 @@ app.get("/api/spotify-playlist", (req, res) => {
   res.redirect(307, `/api/playlist?url=${encodeURIComponent(req.query.url || "")}`);
 });
 
-// 3. Seekable Full-Length Audio Stream Relay (with 206 Partial Content Byte-Range Caching)
+// 3. Full-Length Audio Stream Relay (Never settles for 30s SoundCloud SNIP previews)
 const resolvedStreamCache = new Map();
 
 function cleanTrackQuery(raw) {
@@ -458,6 +530,49 @@ function cleanTrackQuery(raw) {
     .trim();
 }
 
+async function resolveSoundCloudFullOnly(permalink) {
+  try {
+    const clean = await normalizeSoundCloudUrl(permalink);
+    const trackObj = await soundcloud.tracks.get(clean);
+    // Reject 30-second SoundCloud Go+ preview snippets (policy === "SNIP" or duration <= 35s)
+    if (!trackObj || trackObj.policy === "SNIP" || trackObj.policy === "BLOCK") return null;
+    if ((trackObj.duration || 0) <= 35000) return null;
+
+    const transcodings = trackObj?.media?.transcodings || [];
+    const prog = transcodings.find(t => t.format?.protocol === "progressive");
+    if (prog?.url) {
+      const directUrl = await soundcloud.util.fetchStreamUrl(prog.url);
+      if (directUrl && !directUrl.includes(".m3u8")) {
+        return { url: directUrl, mimeType: "audio/mpeg", expiresAt: Date.now() + 1000 * 60 * 12 };
+      }
+    }
+  } catch {}
+  return null;
+}
+
+async function resolveYoutubeDirect(videoUrl) {
+  try {
+    const agent = process.env.YT_COOKIE ? ytdl.createAgent(JSON.parse(process.env.YT_COOKIE)) : undefined;
+    const info = await ytdl.getInfo(videoUrl, {
+      ...(agent ? { agent } : {}),
+      playerClients: ["ANDROID", "IOS", "WEB"]
+    });
+    const formats = ytdl.filterFormats(info.formats, "audioonly");
+    const chosen =
+      formats.find(f => f.mimeType?.includes("audio/mp4") && f.url) ||
+      formats.find(f => f.url) ||
+      ytdl.chooseFormat(info.formats, { quality: "highestaudio", filter: "audioonly" });
+    if (chosen?.url) {
+      return {
+        url: chosen.url,
+        mimeType: chosen.mimeType?.split(";")[0] || "audio/mp4",
+        expiresAt: Date.now() + 1000 * 60 * 15
+      };
+    }
+  } catch {}
+  return null;
+}
+
 async function resolvePlayableSource(rawQuery, scUrl, ytUrl) {
   const cacheKey = `${ytUrl}|${scUrl}|${rawQuery.toLowerCase()}`;
   const cached = resolvedStreamCache.get(cacheKey);
@@ -465,51 +580,16 @@ async function resolvePlayableSource(rawQuery, scUrl, ytUrl) {
     return cached;
   }
 
-  const scClient = new Soundcloud();
-
-  async function resolveSoundCloudDirect(permalink) {
-    try {
-      const trackObj = await scClient.tracks.get(permalink);
-      const transcodings = trackObj?.media?.transcodings || [];
-      const prog = transcodings.find(t => t.format?.protocol === "progressive") || transcodings[0];
-      if (prog?.url) {
-        const directUrl = await scClient.util.fetchStreamUrl(prog.url);
-        if (directUrl && !directUrl.includes(".m3u8")) {
-          return { url: directUrl, mimeType: "audio/mpeg", expiresAt: Date.now() + 1000 * 60 * 12 };
-        }
-      }
-    } catch {}
-    return null;
-  }
-
-  async function resolveYoutubeDirect(videoUrl) {
-    try {
-      const agent = process.env.YT_COOKIE ? ytdl.createAgent(JSON.parse(process.env.YT_COOKIE)) : undefined;
-      const info = await ytdl.getInfo(videoUrl, agent ? { agent } : {});
-      const formats = ytdl.filterFormats(info.formats, "audioonly");
-      const chosen =
-        formats.find(f => f.mimeType?.includes("audio/mp4") && f.url) ||
-        formats.find(f => f.url) ||
-        ytdl.chooseFormat(info.formats, { quality: "highestaudio", filter: "audioonly" });
-      if (chosen?.url) {
-        return {
-          url: chosen.url,
-          mimeType: chosen.mimeType?.split(";")[0] || "audio/mp4",
-          expiresAt: Date.now() + 1000 * 60 * 15
-        };
-      }
-    } catch {}
-    return null;
-  }
-
+  // A. Direct SoundCloud link (ONLY if full-length, skips 30s Go+ SNIP tracks!)
   if (scUrl) {
-    const direct = await resolveSoundCloudDirect(scUrl);
+    const direct = await resolveSoundCloudFullOnly(scUrl);
     if (direct) {
       resolvedStreamCache.set(cacheKey, direct);
       return direct;
     }
   }
 
+  // B. Direct YouTube link
   if (ytUrl) {
     const direct = await resolveYoutubeDirect(ytUrl);
     if (direct) {
@@ -520,9 +600,10 @@ async function resolvePlayableSource(rawQuery, scUrl, ytUrl) {
 
   const query = cleanTrackQuery(rawQuery);
 
+  // C. Search YouTube for full-length official audio / lyric videos
   try {
     const searchResult = await yts(`${query} official audio`);
-    const videos = (searchResult.videos || []).filter(v => v.seconds > 60 && v.seconds < 660).slice(0, 2);
+    const videos = (searchResult.videos || []).filter(v => v.seconds > 60 && v.seconds < 660).slice(0, 3);
     for (const video of videos) {
       const direct = await resolveYoutubeDirect(video.url);
       if (direct) {
@@ -532,13 +613,14 @@ async function resolvePlayableSource(rawQuery, scUrl, ytUrl) {
     }
   } catch {}
 
+  // D. Search SoundCloud community full-length uploads (strictly policy === "ALLOW" and > 60s)
   try {
-    const scSearch = await scClient.tracks.search({ q: query, limit: 10 });
+    const scSearch = await soundcloud.tracks.search({ q: query, limit: 12 });
     const candidates = (scSearch.collection || []).filter(
-      t => t.permalink_url && (t.duration || 0) > 60000 && t.policy !== "BLOCK" && t.policy !== "SNIP"
+      t => t.permalink_url && (t.duration || 0) > 60000 && t.policy === "ALLOW"
     );
     for (const candidate of candidates.slice(0, 3)) {
-      const direct = await resolveSoundCloudDirect(candidate.permalink_url);
+      const direct = await resolveSoundCloudFullOnly(candidate.permalink_url);
       if (direct) {
         resolvedStreamCache.set(cacheKey, direct);
         return direct;
@@ -546,6 +628,7 @@ async function resolvePlayableSource(rawQuery, scUrl, ytUrl) {
     }
   } catch {}
 
+  // E. Last-resort fallback: Deezer CDN MP3
   try {
     const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=1`);
     const dzData = await dzRes.json();
