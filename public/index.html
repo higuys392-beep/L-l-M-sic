@@ -41,7 +41,6 @@
       user-select: none;
     }
 
-    /* Animated Purple & Black Canvas Background */
     #bgCanvas {
       position: fixed;
       inset: 0;
@@ -56,13 +55,11 @@
       z-index: 1;
     }
 
-    /* Custom Scrollbars */
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: rgba(168, 85, 247, 0.3); border-radius: 999px; }
     ::-webkit-scrollbar-thumb:hover { background: rgba(168, 85, 247, 0.55); }
 
-    /* Header */
     header {
       height: 64px;
       background: rgba(9, 4, 17, 0.85);
@@ -168,7 +165,6 @@
       border-color: rgba(192, 132, 252, 0.45);
     }
 
-    /* Main Workspace */
     .workspace {
       display: flex;
       flex: 1;
@@ -266,7 +262,6 @@
     .pl-item:hover .pl-del { opacity: 0.8; }
     .pl-del:hover { opacity: 1 !important; background: rgba(248, 113, 113, 0.18); }
 
-    /* Center Content Area */
     .main {
       flex: 1;
       padding: 20px 24px;
@@ -381,7 +376,6 @@
       letter-spacing: 0.04em;
     }
 
-    /* Animated Equalizer Bars for Active Song */
     .eq-bars {
       display: inline-flex;
       align-items: flex-end;
@@ -401,7 +395,6 @@
       100% { height: 14px; }
     }
 
-    /* VioletStream Frosted Bottom Player Bar */
     footer {
       height: 92px;
       background: rgba(10, 4, 19, 0.88);
@@ -523,24 +516,75 @@
       font-variant-numeric: tabular-nums;
     }
 
-    .seek-bar {
+    .seek-hit-area {
       flex: 1;
-      height: 5px;
-      background: rgba(255, 255, 255, 0.12);
-      border-radius: 999px;
+      height: 18px;
+      display: flex;
+      align-items: center;
       cursor: pointer;
       position: relative;
-      overflow: hidden;
     }
 
-    .seek-bar:hover { height: 7px; }
+    .seek-bar {
+      width: 100%;
+      height: 5px;
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+      position: relative;
+      overflow: visible;
+      transition: height 0.12s ease;
+    }
+
+    .seek-hit-area:hover .seek-bar {
+      height: 7px;
+    }
 
     .seek-fill {
       height: 100%;
       width: 0%;
       background: linear-gradient(90deg, #9333ea, #c084fc, #ec4899);
       border-radius: 999px;
-      transition: width 0.08s linear;
+      position: relative;
+    }
+
+    .seek-thumb {
+      position: absolute;
+      right: -6px;
+      top: 50%;
+      transform: translateY(-50%) scale(0);
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 0 10px rgba(236, 72, 153, 0.9);
+      transition: transform 0.12s ease;
+      pointer-events: none;
+    }
+
+    .seek-hit-area:hover .seek-thumb,
+    .seek-hit-area.dragging .seek-thumb {
+      transform: translateY(-50%) scale(1);
+    }
+
+    .seek-tooltip {
+      position: absolute;
+      bottom: 20px;
+      transform: translateX(-50%);
+      background: rgba(18, 9, 32, 0.95);
+      border: 1px solid rgba(192, 132, 252, 0.45);
+      color: #fff;
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 5px;
+      pointer-events: none;
+      display: none;
+      white-space: nowrap;
+    }
+
+    .seek-hit-area:hover .seek-tooltip,
+    .seek-hit-area.dragging .seek-tooltip {
+      display: block;
     }
 
     .right-controls {
@@ -595,7 +639,6 @@
 </head>
 <body>
 
-  <!-- Animated Purple & Black Background -->
   <canvas id="bgCanvas"></canvas>
 
   <header>
@@ -611,7 +654,7 @@
     </div>
 
     <div class="search-box">
-      <input type="text" id="globalSearchInput" placeholder="Search Spotify, YouTube & SoundCloud..." />
+      <input type="text" id="globalSearchInput" placeholder="Search any song, artist, or album..." />
       <button type="button" class="btn" id="globalSearchBtn">Search</button>
     </div>
 
@@ -668,7 +711,6 @@
     </main>
   </div>
 
-  <!-- VioletStream Glassmorphic Bottom Player -->
   <footer>
     <div class="now-info">
       <img id="nowCover" class="now-cover" src="" alt="" style="display:none;" />
@@ -733,8 +775,13 @@
 
       <div class="seek-row">
         <span id="curTime">0:00</span>
-        <div class="seek-bar" id="seekBar">
-          <div class="seek-fill" id="seekFill"></div>
+        <div class="seek-hit-area" id="seekHitArea">
+          <div class="seek-tooltip" id="seekTooltip">0:00</div>
+          <div class="seek-bar" id="seekBar">
+            <div class="seek-fill" id="seekFill">
+              <div class="seek-thumb"></div>
+            </div>
+          </div>
         </div>
         <span id="durTime">0:00</span>
       </div>
@@ -756,9 +803,7 @@
   </footer>
 
   <script>
-    // ==========================================
     // 1. ANIMATED PURPLE & BLACK NEBULA CANVAS
-    // ==========================================
     (function initPurpleBackground() {
       const canvas = document.getElementById("bgCanvas");
       const ctx = canvas.getContext("2d");
@@ -826,9 +871,7 @@
       draw();
     })();
 
-    // ==========================================
-    // 2. LÏL MÜSIC APP & MULTI-SOURCE STREAMING
-    // ==========================================
+    // 2. LÏL MÜSIC APP, SMART SEARCH, BLOB CSV & INTERACTIVE SEEKING
     const API_BASE = "https://lil-music-proxy.higuys392.workers.dev";
 
     const audio = document.getElementById("audio");
@@ -836,7 +879,8 @@
     const playPauseBtn = document.getElementById("playPauseBtn");
     const playIcon = document.getElementById("playIcon");
     const pauseIcon = document.getElementById("pauseIcon");
-    const seekBar = document.getElementById("seekBar");
+    const seekHitArea = document.getElementById("seekHitArea");
+    const seekTooltip = document.getElementById("seekTooltip");
     const seekFill = document.getElementById("seekFill");
     const curTimeEl = document.getElementById("curTime");
     const durTimeEl = document.getElementById("durTime");
@@ -862,6 +906,7 @@
     let currentIdx = -1;
     let isShuffle = false;
     let isRepeat = false;
+    let isDraggingSeek = false;
 
     function save() {
       localStorage.setItem("lil_music_v2", JSON.stringify(playlists));
@@ -872,6 +917,14 @@
       const m = Math.floor(sec / 60);
       const s = Math.floor(sec % 60);
       return `${m}:${s < 10 ? "0" : ""}${s}`;
+    }
+
+    function getEffectiveDuration() {
+      if (isFinite(audio.duration) && audio.duration > 0) return audio.duration;
+      if (audio.seekable && audio.seekable.length > 0) {
+        return audio.seekable.end(audio.seekable.length - 1);
+      }
+      return 0;
     }
 
     function updatePlayPauseUI() {
@@ -988,15 +1041,32 @@
       });
     }
 
+    // Blob-based CSV saver (works cleanly even on large 100+ song playlists)
     function saveLocalCsv(filename, rows) {
-      const csvString = rows.join("\n");
-      const dataUri = "data:text/csv;charset=utf-8," + encodeURIComponent(csvString);
+      const csvString = "\uFEFF" + rows.join("\n");
+      const blob = new Blob([csvString], { type: "text/csv;charset=utf-8;" });
+      const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = dataUri;
+      a.href = blobUrl;
       a.download = `${filename.replace(/[^a-z0-9]/gi, "_")}.csv`;
       document.body.appendChild(a);
       a.click();
       a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    }
+
+    async function fallbackCatalogSearch(q) {
+      const res = await fetch(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=20`);
+      const data = await res.json();
+      return (data.results || []).map(item => ({
+        title: item.trackName,
+        artist: item.artistName,
+        album: item.collectionName || "",
+        cover: item.artworkUrl100 ? item.artworkUrl100.replace("100x100bb", "300x300bb") : "",
+        scUrl: "",
+        ytUrl: "",
+        source: "Catalog"
+      }));
     }
 
     async function runSearch() {
@@ -1004,18 +1074,30 @@
       if (!q) return;
       statusLabel.textContent = "Searching...";
       try {
-        const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(q)}`);
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Search failed");
+        let tracks = [];
+        try {
+          const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(q)}`, {
+            signal: AbortSignal.timeout(8000)
+          });
+          const data = await res.json();
+          if (res.ok && Array.isArray(data.tracks) && data.tracks.length > 0) {
+            tracks = data.tracks;
+          }
+        } catch {}
+
+        if (tracks.length === 0) {
+          tracks = await fallbackCatalogSearch(q);
+        }
+
         activePlaylistId = null;
         activeViewName = `Search: "${q}"`;
-        activeViewTracks = data.tracks || [];
+        activeViewTracks = tracks;
         currentIdx = -1;
         render();
         statusLabel.textContent = `Found ${activeViewTracks.length} songs`;
       } catch (err) {
         statusLabel.textContent = "Search error";
-        alert("Could not reach server: " + err.message);
+        alert("Could not search right now: " + err.message);
       }
     }
 
@@ -1117,6 +1199,7 @@
       });
 
       audio.src = `${API_BASE}/api/stream?${params.toString()}`;
+      audio.load();
       audio.play()
         .then(() => {
           statusLabel.textContent = "Playing";
@@ -1148,7 +1231,6 @@
       }
     }
 
-    // Player Controls Wiring
     playPauseBtn.onclick = () => {
       if (!audio.src) {
         if (activeViewTracks.length) playTrack(0);
@@ -1188,24 +1270,71 @@
       this.classList.toggle("active", isRepeat);
     };
 
+    function getSeekFraction(clientX) {
+      const rect = seekHitArea.getBoundingClientRect();
+      return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    }
+
+    function applySeekFromClientX(clientX) {
+      const dur = getEffectiveDuration();
+      if (!dur) return;
+      const pct = getSeekFraction(clientX);
+      const targetTime = pct * dur;
+      seekFill.style.width = `${pct * 100}%`;
+      curTimeEl.textContent = formatTime(targetTime);
+      audio.currentTime = targetTime;
+    }
+
+    seekHitArea.addEventListener("mousemove", (e) => {
+      const dur = getEffectiveDuration();
+      const pct = getSeekFraction(e.clientX);
+      seekTooltip.style.left = `${pct * 100}%`;
+      seekTooltip.textContent = dur ? formatTime(pct * dur) : "0:00";
+      if (isDraggingSeek) {
+        applySeekFromClientX(e.clientX);
+      }
+    });
+
+    seekHitArea.addEventListener("mousedown", (e) => {
+      isDraggingSeek = true;
+      seekHitArea.classList.add("dragging");
+      applySeekFromClientX(e.clientX);
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!isDraggingSeek) return;
+      applySeekFromClientX(e.clientX);
+    });
+
+    window.addEventListener("mouseup", () => {
+      if (isDraggingSeek) {
+        isDraggingSeek = false;
+        seekHitArea.classList.remove("dragging");
+      }
+    });
+
+    audio.addEventListener("loadedmetadata", () => {
+      const dur = getEffectiveDuration();
+      if (dur) durTimeEl.textContent = formatTime(dur);
+    });
+
+    audio.addEventListener("durationchange", () => {
+      const dur = getEffectiveDuration();
+      if (dur) durTimeEl.textContent = formatTime(dur);
+    });
+
     audio.addEventListener("timeupdate", () => {
-      if (!audio.duration) return;
-      const pct = (audio.currentTime / audio.duration) * 100;
+      const dur = getEffectiveDuration();
+      if (!dur || isDraggingSeek) return;
+      const pct = Math.min(100, (audio.currentTime / dur) * 100);
       seekFill.style.width = `${pct}%`;
       curTimeEl.textContent = formatTime(audio.currentTime);
-      durTimeEl.textContent = formatTime(audio.duration);
+      durTimeEl.textContent = formatTime(dur);
     });
 
     audio.addEventListener("play", updatePlayPauseUI);
     audio.addEventListener("pause", updatePlayPauseUI);
     audio.addEventListener("ended", playNextTrack);
-
-    seekBar.onclick = (e) => {
-      if (!audio.duration) return;
-      const rect = seekBar.getBoundingClientRect();
-      const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      audio.currentTime = pct * audio.duration;
-    };
 
     volSlider.oninput = (e) => {
       audio.volume = parseFloat(e.target.value);
