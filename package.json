@@ -1,15 +1,17 @@
 {
-  "name": "lil-music",
-  "version": "2.5.0",
+  "name": "aetheris-music",
+  "version": "3.0.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
+    "@choewy/yt-dlp": "^1.0.4",
     "@distube/ytdl-core": "^4.16.12",
+    "csv-parse": "^5.5.6",
     "express": "^4.19.2",
+    "multer": "^1.4.5-lts.1",
     "soundcloud.ts": "^0.6.4",
-    "youtube-dl-exec": "^3.1.20",
     "yt-search": "^2.12.1"
   }
 }
