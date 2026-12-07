@@ -3,6 +3,7 @@ const cors = require("cors");
 const { execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
+const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -17,6 +18,7 @@ const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const MIN_DURATION_SEC = 60;
 const COOKIES_PATH = "/tmp/yt-cookies.txt";
 
+// Write YT_COOKIES environment variable to /tmp/yt-cookies.txt on startup
 function syncCookiesFile() {
   const raw = process.env.YT_COOKIES;
   if (!raw || !raw.trim()) return null;
@@ -232,7 +234,7 @@ async function resolveViaSoundCloud(query) {
   throw new Error("SoundCloud: missing stream URL in transcoding response");
 }
 
-// 3. yt-dlp resolver with full stderr capture for debugging
+// 3. yt-dlp resolver using Render's built-in Node.js runtime (--js-runtimes node)
 function resolveViaYtDlp(query) {
   return new Promise((resolve, reject) => {
     const localBin = path.join(__dirname, "bin", "yt-dlp");
@@ -243,12 +245,13 @@ function resolveViaYtDlp(query) {
 
     const args = [
       `ytsearch3:${searchQuery}`,
+      "--js-runtimes",
+      `node:${process.execPath}`,
       "-f",
       "bestaudio[ext=m4a]/bestaudio",
       "--print",
       "%(title)s\t%(uploader)s\t%(duration)s\t%(url)s",
-      "--no-playlist",
-      "--no-warnings"
+      "--no-playlist"
     ];
 
     if (fs.existsSync(COOKIES_PATH)) {
@@ -256,10 +259,6 @@ function resolveViaYtDlp(query) {
     }
 
     execFile(bin, args, { timeout: 15000 }, (err, stdout, stderr) => {
-      if (err) {
-        const detail = (stderr || err.message || "yt-dlp error").trim().split("\n").slice(-2).join(" | ");
-        return reject(new Error(`yt-dlp failed: ${detail}`));
-      }
       const lines = (stdout || "").trim().split(/\r?\n/).filter(Boolean);
 
       for (const line of lines) {
@@ -278,7 +277,13 @@ function resolveViaYtDlp(query) {
           return resolve(url);
         }
       }
-      reject(new Error(`yt-dlp: ${lines.length} results returned, none passed >= 60s original filter`));
+
+      const cleanErr = (stderr || err?.message || "no matching tracks")
+        .split(/\r?\n/)
+        .filter(l => l.includes("ERROR:") || l.includes("WARNING:"))
+        .slice(-2)
+        .join(" | ");
+      reject(new Error(`yt-dlp: ${cleanErr || "no verified >= 60s track found"}`));
     });
   });
 }
@@ -316,7 +321,6 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// Diagnostic endpoint: open /api/debug?q=Artist%20-%20Song in your browser to see exact errors
 app.get("/api/debug", async (req, res) => {
   const q = String(req.query.q || "M83 - Midnight City").trim();
   const [sc, audius, ytdlp] = await Promise.allSettled([
@@ -328,9 +332,18 @@ app.get("/api/debug", async (req, res) => {
   res.json({
     query: q,
     cookiesLoaded: fs.existsSync(COOKIES_PATH),
-    soundcloud: sc.status === "fulfilled" ? { ok: true } : { ok: false, error: sc.reason?.message },
-    audius: audius.status === "fulfilled" ? { ok: true } : { ok: false, error: audius.reason?.message },
-    ytdlp: ytdlp.status === "fulfilled" ? { ok: true } : { ok: false, error: ytdlp.reason?.message }
+    soundcloud:
+      sc.status === "fulfilled"
+        ? { ok: true }
+        : { ok: false, error: sc.reason?.message },
+    audius:
+      audius.status === "fulfilled"
+        ? { ok: true }
+        : { ok: false, error: audius.reason?.message },
+    ytdlp:
+      ytdlp.status === "fulfilled"
+        ? { ok: true }
+        : { ok: false, error: ytdlp.reason?.message }
   });
 });
 
@@ -352,6 +365,38 @@ app.get("/api/stream", async (req, res) => {
   try {
     const { url, source } = await resolveBestStream(q);
     console.log(`[STREAM OK] "${q}" -> ${source}`);
+
+    // Proxy IP-locked googlevideo URLs directly through Render
+    if (url.includes("googlevideo.com")) {
+      const headers = {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+      };
+      if (req.headers.range) {
+        headers.Range = req.headers.range;
+      }
+
+      const upstream = await fetch(url, { headers });
+      if (!upstream.ok && upstream.status !== 206) {
+        streamCache.delete(q.toLowerCase());
+        return res.status(upstream.status).send("Upstream stream rejected");
+      }
+
+      res.status(upstream.status);
+      for (const h of [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges"
+      ]) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+
+      return Readable.fromWeb(upstream.body).pipe(res);
+    }
+
+    // SoundCloud and Audius URLs work directly via redirect
     res.redirect(302, url);
   } catch (aggErr) {
     const reasons = (aggErr.errors || []).map(e => e.message).join(" ; ");
