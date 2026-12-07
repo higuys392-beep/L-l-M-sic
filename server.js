@@ -1,6 +1,7 @@
 const express = require("express");
 const cors = require("cors");
 const path = require("path");
+const { Innertube, UniversalCache } = require("youtubei.js");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -9,33 +10,26 @@ app.use(cors());
 app.use(express.json({ limit: "5mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-const AUDIUS_NODES = [
-  "https://discoveryprovider.audius.co",
-  "https://discoveryprovider2.audius.co",
-  "https://discoveryprovider3.audius.co"
-];
+let ytClient = null;
+let ytInitPromise = null;
 
-let cachedAudiusHost = null;
-let audiusHostExpires = 0;
-
-async function getAudiusHost() {
-  if (cachedAudiusHost && Date.now() < audiusHostExpires) {
-    return cachedAudiusHost;
+async function getYtMusic() {
+  if (ytClient) return ytClient;
+  if (!ytInitPromise) {
+    ytInitPromise = Innertube.create({
+      cache: new UniversalCache(false),
+      generate_session_locally: true
+    })
+      .then((client) => {
+        ytClient = client;
+        return client;
+      })
+      .catch((err) => {
+        ytInitPromise = null;
+        throw err;
+      });
   }
-  try {
-    const res = await fetch("https://api.audius.co", {
-      signal: AbortSignal.timeout(4000)
-    });
-    if (res.ok) {
-      const json = await res.json();
-      if (Array.isArray(json.data) && json.data.length > 0) {
-        cachedAudiusHost = json.data[0];
-        audiusHostExpires = Date.now() + 10 * 60 * 1000;
-        return cachedAudiusHost;
-      }
-    }
-  } catch {}
-  return AUDIUS_NODES[0];
+  return ytInitPromise;
 }
 
 function cleanQuery(q) {
@@ -48,39 +42,89 @@ function cleanQuery(q) {
 
 function normalizeArtwork(url) {
   if (!url || typeof url !== "string") return "";
-  return url.replace("100x100bb", "500x500bb");
+  return url
+    .replace(/=w\d+-h\d+[^&?]*/g, "=w544-h544-l90-rj")
+    .replace("100x100bb", "500x500bb");
 }
 
-function scoreMatch(query, title, artist) {
-  const qTokens = cleanQuery(query).toLowerCase().split(/\s+/).filter(Boolean);
-  const hay = `${title} ${artist}`.toLowerCase();
-  if (!qTokens.length) return 0;
-  let hits = 0;
-  for (const tok of qTokens) {
-    if (hay.includes(tok)) hits++;
-  }
-  let score = hits / qTokens.length;
-  // Penalize unwanted edits unless explicitly searched
-  if (!/remix|nightcore|sped up|slowed|cover|karaoke|instrumental/i.test(query)) {
-    if (/remix|nightcore|sped up|slowed|karaoke|instrumental/i.test(title)) {
-      score -= 0.35;
+function extractMusicItems(searchResult) {
+  const tracks = [];
+  const seen = new Set();
+
+  const shelves = searchResult?.results || [];
+  for (const shelf of shelves) {
+    const contents = shelf?.contents || [];
+    for (const item of contents) {
+      const videoId = item?.id || item?.video_id || item?.endpoint?.payload?.videoId;
+      const title =
+        item?.title?.text ||
+        (typeof item?.title === "string" ? item.title : "") ||
+        item?.flex_columns?.[0]?.title?.text ||
+        "";
+      if (!videoId || !title || seen.has(videoId)) continue;
+      seen.add(videoId);
+
+      const artist =
+        item?.artists?.map((a) => a.name).join(", ") ||
+        item?.author?.name ||
+        item?.flex_columns?.[1]?.title?.runs?.[0]?.text ||
+        "Unknown Artist";
+
+      const album = item?.album?.name || "";
+      const duration =
+        item?.duration?.seconds ||
+        (typeof item?.duration === "number" ? item.duration : 180);
+
+      const rawThumb =
+        item?.thumbnails?.[0]?.url ||
+        item?.thumbnail?.contents?.[0]?.url ||
+        "";
+
+      tracks.push({
+        videoId,
+        title,
+        artist,
+        album,
+        duration,
+        cover: normalizeArtwork(rawThumb),
+        query: `${artist} - ${title}`
+      });
     }
   }
-  return score;
+  return tracks;
 }
 
-app.get("/api/health", (req, res) => {
-  res.json({ ok: true, mode: "direct-audio", timestamp: Date.now() });
+app.get("/api/health", async (req, res) => {
+  try {
+    await getYtMusic();
+    res.json({ ok: true, engine: "youtube-music", timestamp: Date.now() });
+  } catch {
+    res.json({ ok: true, engine: "fallback", timestamp: Date.now() });
+  }
 });
 
-async function searchCatalogTracks(query, limit = 24) {
+// 1. Exact YouTube Music Song Search
+async function searchYouTubeMusic(query, limit = 24) {
   const q = String(query || "").trim();
   if (!q) return [];
 
-  const results = [];
-  const seen = new Set();
+  try {
+    const yt = await getYtMusic();
+    const res = await yt.music.search(q, { type: "song" });
+    const songs = extractMusicItems(res);
+    if (songs.length > 0) return songs.slice(0, limit);
+  } catch {
+    // Fall back to general YouTube Music search if filtered shelf is empty
+  }
 
-  // 1. iTunes metadata + previewUrl
+  try {
+    const yt = await getYtMusic();
+    const res = await yt.music.search(q);
+    const items = extractMusicItems(res);
+    if (items.length > 0) return items.slice(0, limit);
+  } catch {}
+
+  // Backup metadata search via iTunes if YouTube Music is temporarily rate-limited
   try {
     const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
       q
@@ -88,130 +132,159 @@ async function searchCatalogTracks(query, limit = 24) {
     const res = await fetch(itunesUrl, { signal: AbortSignal.timeout(5000) });
     if (res.ok) {
       const data = await res.json();
-      for (const item of data.results || []) {
-        const title = item.trackName || "";
-        const artist = item.artistName || "";
-        if (!title || !artist) continue;
-        const key = `${artist.toLowerCase()}::${title.toLowerCase()}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-
-        results.push({
-          title,
-          artist,
-          album: item.collectionName || "",
-          duration: item.trackTimeMillis ? Math.round(item.trackTimeMillis / 1000) : 180,
-          cover: normalizeArtwork(item.artworkUrl100),
-          previewUrl: item.previewUrl || "",
-          query: `${artist} - ${title}`
-        });
-      }
+      return (data.results || []).map((item) => ({
+        videoId: "",
+        title: item.trackName || "",
+        artist: item.artistName || "",
+        album: item.collectionName || "",
+        duration: item.trackTimeMillis ? Math.round(item.trackTimeMillis / 1000) : 180,
+        cover: normalizeArtwork(item.artworkUrl100),
+        previewUrl: item.previewUrl || "",
+        query: `${item.artistName} - ${item.trackName}`
+      }));
     }
   } catch {}
 
-  // 2. Audius full-track catalog
-  try {
-    const host = await getAudiusHost();
-    const audiusUrl = `${host}/v1/tracks/search?query=${encodeURIComponent(
-      q
-    )}&app_name=AETHERIS`;
-    const res = await fetch(audiusUrl, { signal: AbortSignal.timeout(5000) });
-    if (res.ok) {
-      const data = await res.json();
-      for (const t of (data.data || []).slice(0, limit)) {
-        const title = t.title || "";
-        const artist = t.user?.name || "";
-        if (!title || !artist) continue;
-        const key = `${artist.toLowerCase()}::${title.toLowerCase()}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-
-        results.push({
-          title,
-          artist,
-          album: "",
-          duration: t.duration || 180,
-          cover: t.artwork?.["480x480"] || t.artwork?.["150x150"] || "",
-          previewUrl: `${host}/v1/tracks/${t.id}/stream?app_name=AETHERIS`,
-          query: `${artist} - ${title}`
-        });
-      }
-    }
-  } catch {}
-
-  return results;
+  return [];
 }
 
 app.get("/api/search", async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.json({ tracks: [] });
-  const tracks = await searchCatalogTracks(q, 24);
+  const tracks = await searchYouTubeMusic(q, 24);
   res.json({ tracks });
 });
 
+// 2. Resolve Track to Direct Stream Endpoint (Works 100% on file://)
 app.get("/api/resolve", async (req, res) => {
   const rawQ = String(req.query.q || "").trim();
-  if (!rawQ) return res.status(400).json({ error: "Missing query" });
+  let videoId = String(req.query.id || "").trim();
+  let cover = "";
 
-  const q = cleanQuery(rawQ);
-  let bestAudiusUrl = "";
-  let bestAudiusCover = "";
-  let bestAudiusScore = 0;
-
-  // Search Audius for best full-track match
-  try {
-    const host = await getAudiusHost();
-    const audiusRes = await fetch(
-      `${host}/v1/tracks/search?query=${encodeURIComponent(q)}&app_name=AETHERIS`,
-      { signal: AbortSignal.timeout(5000) }
-    );
-    if (audiusRes.ok) {
-      const data = await audiusRes.json();
-      for (const item of (data.data || []).slice(0, 8)) {
-        if (!item?.id) continue;
-        const s = scoreMatch(q, item.title || "", item.user?.name || "");
-        if (s > bestAudiusScore) {
-          bestAudiusScore = s;
-          bestAudiusUrl = `${host}/v1/tracks/${item.id}/stream?app_name=AETHERIS`;
-          bestAudiusCover = item.artwork?.["480x480"] || "";
-        }
-      }
+  if (!videoId && rawQ) {
+    const hits = await searchYouTubeMusic(cleanQuery(rawQ), 1);
+    if (hits[0]) {
+      videoId = hits[0].videoId || "";
+      cover = hits[0].cover || "";
     }
-  } catch {}
+  }
 
-  // Also fetch iTunes preview as guaranteed fallback
-  let itunesPreviewUrl = "";
-  let itunesCover = "";
-  try {
-    const itRes = await fetch(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(
-        q
-      )}&media=music&entity=song&limit=3`,
-      { signal: AbortSignal.timeout(4500) }
-    );
-    if (itRes.ok) {
-      const data = await itRes.json();
-      const hit = (data.results || []).find((r) => r.previewUrl);
-      if (hit) {
-        itunesPreviewUrl = hit.previewUrl;
-        itunesCover = normalizeArtwork(hit.artworkUrl100);
-      }
-    }
-  } catch {}
+  const baseUrl = `${req.protocol}://${req.get("host")}`;
+  if (videoId) {
+    return res.json({
+      query: rawQ,
+      videoId,
+      audioUrl: `${baseUrl}/api/stream?id=${encodeURIComponent(videoId)}&q=${encodeURIComponent(rawQ)}`,
+      cover
+    });
+  }
 
-  // Use Audius full stream if it's a solid match; otherwise use iTunes preview so we never play a random unrelated song
-  const useAudius = bestAudiusUrl && bestAudiusScore >= 0.45;
-  const primaryUrl = useAudius ? bestAudiusUrl : itunesPreviewUrl || bestAudiusUrl;
-  const fallbackUrl = useAudius ? itunesPreviewUrl : "";
-
-  res.json({
+  // Direct fallback if no videoId was found
+  return res.json({
     query: rawQ,
-    audioUrl: primaryUrl,
-    fallbackUrl,
-    cover: bestAudiusCover || itunesCover
+    videoId: "",
+    audioUrl: `${baseUrl}/api/stream?q=${encodeURIComponent(rawQ)}`,
+    cover
   });
 });
 
+// 3. Direct Full-Track Audio Stream Proxy (No iframe, works on file://)
+async function getFallbackDirectAudio(query) {
+  // Audius full-track stream
+  try {
+    const discRes = await fetch("https://api.audius.co", { signal: AbortSignal.timeout(3500) });
+    const discJson = discRes.ok ? await discRes.json() : null;
+    const host = discJson?.data?.[0] || "https://discoveryprovider.audius.co";
+    const res = await fetch(
+      `${host}/v1/tracks/search?query=${encodeURIComponent(cleanQuery(query))}&app_name=AETHERIS`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const first = data.data?.[0];
+      if (first?.id) {
+        return `${host}/v1/tracks/${first.id}/stream?app_name=AETHERIS`;
+      }
+    }
+  } catch {}
+
+  // iTunes preview fallback
+  try {
+    const res = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(
+        cleanQuery(query)
+      )}&media=music&entity=song&limit=1`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      if (data.results?.[0]?.previewUrl) return data.results[0].previewUrl;
+    }
+  } catch {}
+
+  return "";
+}
+
+app.get("/api/stream", async (req, res) => {
+  const videoId = String(req.query.id || "").trim();
+  const query = String(req.query.q || "").trim();
+
+  if (videoId) {
+    try {
+      const yt = await getYtMusic();
+      const info = await yt.getBasicInfo(videoId);
+      const format = info.chooseFormat({ type: "audio", quality: "best" });
+      const decipheredUrl = format?.decipher(yt.session.player);
+
+      if (decipheredUrl) {
+        const rangeHeader = req.headers.range;
+        const upstream = await fetch(decipheredUrl, {
+          headers: {
+            ...(rangeHeader ? { Range: rangeHeader } : {}),
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+          }
+        });
+
+        if (upstream.ok || upstream.status === 206) {
+          res.status(upstream.status);
+          const contentType = upstream.headers.get("content-type") || "audio/mp4";
+          const contentLength = upstream.headers.get("content-length");
+          const contentRange = upstream.headers.get("content-range");
+          res.setHeader("Content-Type", contentType);
+          res.setHeader("Accept-Ranges", "bytes");
+          if (contentLength) res.setHeader("Content-Length", contentLength);
+          if (contentRange) res.setHeader("Content-Range", contentRange);
+
+          const reader = upstream.body.getReader();
+          req.on("close", () => {
+            try { reader.cancel(); } catch {}
+          });
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            res.write(Buffer.from(value));
+          }
+          return res.end();
+        }
+      }
+    } catch {
+      // Fall through to backup audio stream if YouTube blocks datacenter IP
+    }
+  }
+
+  if (query) {
+    const fallbackUrl = await getFallbackDirectAudio(query);
+    if (fallbackUrl) {
+      return res.redirect(302, fallbackUrl);
+    }
+  }
+
+  res.status(404).json({ error: "No playable audio stream found" });
+});
+
+// 4. Batch Match Imported Tracks Against YouTube Music
 app.post("/api/match-tracks", async (req, res) => {
   const incoming = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
   if (!incoming.length) return res.json({ tracks: [] });
@@ -221,15 +294,15 @@ app.post("/api/match-tracks", async (req, res) => {
       const q = cleanQuery(item.query || `${item.artist || ""} - ${item.title || ""}`);
       if (!q) return item;
       try {
-        const hits = await searchCatalogTracks(q, 1);
+        const hits = await searchYouTubeMusic(q, 1);
         if (hits.length > 0) {
           return {
+            videoId: hits[0].videoId || "",
             title: hits[0].title,
             artist: hits[0].artist,
             album: hits[0].album || item.album || "",
             duration: hits[0].duration || item.duration || 180,
             cover: hits[0].cover || item.cover || "",
-            previewUrl: hits[0].previewUrl || item.previewUrl || "",
             query: hits[0].query
           };
         }
@@ -241,6 +314,7 @@ app.post("/api/match-tracks", async (req, res) => {
   res.json({ tracks: matched });
 });
 
+// 5. Public Spotify Link Importer
 app.post("/api/import-url", async (req, res) => {
   const url = String(req.body?.url || "").trim();
   if (!url.includes("spotify.com")) {
@@ -297,5 +371,5 @@ app.post("/api/import-url", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`AETHERIS direct-audio backend running on port ${PORT}`);
+  console.log(`AETHERIS YouTube Music backend running on port ${PORT}`);
 });
