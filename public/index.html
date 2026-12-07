@@ -227,6 +227,17 @@
       gap: 14px;
     }
 
+    .import-file-input {
+      width: 100%;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 13px;
+      color: var(--text-main);
+      font-size: 0.88rem;
+      outline: none;
+    }
+
     .import-textarea {
       width: 100%;
       background: var(--bg-elevated);
@@ -503,17 +514,26 @@
     </section>
 
     <section id="import-panel" class="import-panel">
-      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import Tracklist</div>
-      <div style="font-size:0.82rem; color:var(--text-muted);">Paste one "Artist - Song" per line:</div>
-      <textarea
-        id="import-text-input"
-        class="import-textarea"
-        rows="5"
-        placeholder="Tame Impala - Dracula&#10;M83 - Midnight City&#10;Daft Punk - Instant Crush"
-      ></textarea>
-      <button id="btn-import-text" type="button" class="btn" style="align-self:flex-start; padding:10px 18px;">
-        Import & Match Songs
-      </button>
+      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import Playlist</div>
+
+      <div style="display:flex; flex-direction:column; gap:6px;">
+        <label style="font-size:0.82rem; color:var(--text-muted);">1. Upload CSV File (Exportify / TuneMyMusic)</label>
+        <input id="import-csv-input" class="import-file-input" type="file" accept=".csv,text/csv" />
+      </div>
+
+      <div style="display:flex; flex-direction:column; gap:6px;">
+        <label style="font-size:0.82rem; color:var(--text-muted);">2. Or Paste Tracklist (One "Artist - Song" per line)</label>
+        <textarea
+          id="import-text-input"
+          class="import-textarea"
+          rows="4"
+          placeholder="Tame Impala - Dracula&#10;M83 - Midnight City&#10;Daft Punk - Instant Crush"
+        ></textarea>
+        <button id="btn-import-text" type="button" class="btn" style="align-self:flex-start; padding:10px 18px;">
+          Import & Match Songs
+        </button>
+      </div>
+
       <div id="import-status" style="font-size:0.84rem; color:var(--purple-bright);"></div>
     </section>
 
@@ -768,7 +788,6 @@
       return false;
     }
 
-    // Direct Browser Catalog Search (Works 100% offline/file:// without Render dependency)
     async function searchDirectCatalog(query, limit = 25) {
       const q = String(query || "").trim();
       if (!q) return [];
@@ -1106,7 +1125,6 @@
       statusPill.className = "status-pill";
       renderTracks();
 
-      // 1. Ask Render bridge for full-length stream URL
       let fullStreamUrl = "";
       try {
         const res = await fetch(`${API_BASE}/api/resolve?q=${encodeURIComponent(track.query)}`, {
@@ -1125,7 +1143,6 @@
         return;
       }
 
-      // 2. Fallback to guaranteed 30s official studio preview if full stream is blocked
       let previewUrl = track.previewUrl || "";
       if (!previewUrl) {
         try {
@@ -1254,6 +1271,90 @@
       activeTrackQuery = "";
       saveState();
       if (currentTab === "queue") renderTracks();
+    });
+
+    function parseCsvRow(line) {
+      const cols = [];
+      let cur = "";
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"' && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else if (ch === '"') {
+          inQuotes = !inQuotes;
+        } else if (ch === "," && !inQuotes) {
+          cols.push(cur.trim());
+          cur = "";
+        } else {
+          cur += ch;
+        }
+      }
+      cols.push(cur.trim());
+      return cols;
+    }
+
+    document.getElementById("import-csv-input").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).filter((l) => l.trim());
+      if (lines.length < 2) {
+        importStatus.textContent = "CSV file appears empty.";
+        return;
+      }
+
+      const headers = parseCsvRow(lines[0]).map((h) => h.toLowerCase());
+      const titleIdx = headers.findIndex((h) => h.includes("track name") || h === "title" || h === "name");
+      const artistIdx = headers.findIndex((h) => h.includes("artist"));
+      const albumIdx = headers.findIndex((h) => h.includes("album"));
+      const durIdx = headers.findIndex((h) => h.includes("duration"));
+
+      if (titleIdx === -1 || artistIdx === -1) {
+        importStatus.textContent = "CSV must contain Track Name and Artist Name columns.";
+        return;
+      }
+
+      const rawRows = [];
+      for (const line of lines.slice(1)) {
+        const cols = parseCsvRow(line);
+        const title = cols[titleIdx];
+        const rawArtists = (cols[artistIdx] || "").split(";").map((s) => s.trim()).filter(Boolean);
+        const primaryArtist = rawArtists[0] || "";
+        const displayArtist = rawArtists.join(", ");
+        if (!title || !primaryArtist) continue;
+        const rawDur = Number(cols[durIdx] || 180000);
+        const duration = rawDur > 2000 ? Math.round(rawDur / 1000) : rawDur || 180;
+        rawRows.push({
+          title,
+          artist: displayArtist,
+          album: albumIdx !== -1 ? cols[albumIdx] || "" : "",
+          duration,
+          query: `${primaryArtist} - ${title}`
+        });
+      }
+
+      const matched = [];
+      for (let i = 0; i < rawRows.length; i++) {
+        importStatus.textContent = `Matching ${i + 1} of ${rawRows.length}...`;
+        try {
+          const hits = await searchDirectCatalog(rawRows[i].query, 1);
+          if (hits[0]) {
+            matched.push(hits[0]);
+            continue;
+          }
+        } catch {}
+        matched.push({ ...rawRows[i], cover: "", previewUrl: "" });
+      }
+
+      const plName = file.name.replace(/\.csv$/i, "");
+      createPlaylist(plName, matched);
+      queue = matched.map(sanitizeTrack);
+      saveState();
+      importStatus.textContent = `Imported ${matched.length} songs into "${plName}"!`;
+      switchTab("queue");
+      playAtIndex(0);
     });
 
     document.getElementById("btn-import-text").addEventListener("click", async () => {
