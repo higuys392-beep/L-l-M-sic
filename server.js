@@ -389,7 +389,7 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
-// HTTPS-hosted YouTube IFrame bridge with postMessage control & telemetry for local file:// clients
+// HTTPS-hosted youtube-nocookie IFrame bridge to prevent Error 152-4 and Error 153 on file:// clients
 app.get("/embed/:videoId", (req, res) => {
   const videoId = String(req.params.videoId || "").replace(/[^a-zA-Z0-9_-]/g, "");
   if (!videoId) return res.status(400).send("Invalid video ID");
@@ -423,14 +423,14 @@ app.get("/embed/:videoId", (req, res) => {
       player = new YT.Player("player", {
         width: "100%",
         height: "100%",
+        host: "https://www.youtube-nocookie.com",
         videoId: pendingId,
         playerVars: {
           autoplay: 1,
           playsinline: 1,
           rel: 0,
           modestbranding: 1,
-          enablejsapi: 1,
-          origin: window.location.origin
+          enablejsapi: 1
         },
         events: {
           onReady: (e) => {
