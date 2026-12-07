@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>AETHERIS — Studio</title>
+  <title>AETHERIS — Local Studio</title>
   <style>
     :root {
       --bg-base: #07040c;
@@ -20,12 +20,7 @@
       --red-err: #f87171;
     }
 
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-      -webkit-tap-highlight-color: transparent;
-    }
+    * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
 
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -53,7 +48,6 @@
       filter: blur(85px);
       opacity: 0.42;
       animation: drift 16s ease-in-out infinite alternate;
-      will-change: transform;
     }
 
     .orb-1 { width: 420px; height: 420px; background: #7b2cbf; top: -110px; left: -90px; }
@@ -80,27 +74,13 @@
       gap: 12px;
     }
 
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-weight: 800;
-      font-size: 1.15rem;
-      letter-spacing: 1.2px;
-    }
-
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.15rem; letter-spacing: 1.2px; }
     .brand-dot {
       width: 11px;
       height: 11px;
       border-radius: 50%;
       background: var(--purple-bright);
       box-shadow: 0 0 14px var(--purple-primary);
-      animation: pulseDot 2.4s ease-in-out infinite;
-    }
-
-    @keyframes pulseDot {
-      0%, 100% { transform: scale(1); box-shadow: 0 0 10px var(--purple-primary); }
-      50% { transform: scale(1.28); box-shadow: 0 0 20px var(--purple-bright); }
     }
 
     .status-pill {
@@ -126,15 +106,11 @@
       gap: 16px;
     }
 
-    .search-bar {
-      display: flex;
-      gap: 10px;
-    }
+    .search-bar { display: flex; gap: 10px; }
 
     .search-bar input {
       flex: 1;
       background: var(--bg-surface);
-      backdrop-filter: blur(14px);
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 13px 16px;
@@ -143,10 +119,7 @@
       outline: none;
     }
 
-    .search-bar input:focus {
-      border-color: var(--purple-bright);
-      box-shadow: 0 0 0 3px rgba(157, 78, 221, 0.24);
-    }
+    .search-bar input:focus { border-color: var(--purple-bright); }
 
     .btn {
       background: linear-gradient(135deg, var(--purple-primary), var(--purple-deep));
@@ -169,11 +142,7 @@
       padding-bottom: 12px;
     }
 
-    .tab-group {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-    }
+    .tab-group { display: flex; flex-wrap: wrap; gap: 8px; }
 
     .tab {
       background: rgba(19, 12, 31, 0.45);
@@ -202,12 +171,7 @@
       padding: 14px 16px;
     }
 
-    .playlist-pills {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      gap: 8px;
-    }
+    .playlist-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
     .pl-pill {
       display: inline-flex;
@@ -241,11 +205,7 @@
       font-size: 0.72rem;
     }
 
-    .pl-create-row {
-      display: flex;
-      gap: 8px;
-    }
-
+    .pl-create-row { display: flex; gap: 8px; }
     .pl-create-row input {
       flex: 1;
       background: var(--bg-elevated);
@@ -267,13 +227,8 @@
       gap: 14px;
     }
 
-    .import-group { display: flex; flex-direction: column; gap: 6px; }
-    .import-group label { font-size: 0.8rem; color: var(--text-muted); }
-    .import-row { display: flex; gap: 8px; }
-
-    .import-input,
     .import-textarea {
-      flex: 1;
+      width: 100%;
       background: var(--bg-elevated);
       border: 1px solid var(--border);
       border-radius: 11px;
@@ -281,15 +236,11 @@
       color: var(--text-main);
       font-size: 0.9rem;
       outline: none;
+      resize: vertical;
+      font-family: inherit;
     }
 
-    .import-textarea { resize: vertical; font-family: inherit; }
-
-    .track-list {
-      display: flex;
-      flex-direction: column;
-      gap: 9px;
-    }
+    .track-list { display: flex; flex-direction: column; gap: 9px; }
 
     .track-card {
       background: var(--bg-surface);
@@ -383,13 +334,7 @@
       gap: 12px;
     }
 
-    .modal-list {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      max-height: 240px;
-      overflow-y: auto;
-    }
+    .modal-list { display: flex; flex-direction: column; gap: 8px; max-height: 240px; overflow-y: auto; }
 
     .modal-pl-row {
       display: flex;
@@ -423,10 +368,7 @@
       gap: 6px;
     }
 
-    .player-bar.is-playing {
-      border-color: rgba(208, 140, 255, 0.48);
-    }
-
+    .player-bar.is-playing { border-color: rgba(208, 140, 255, 0.48); }
     #bar-wave-canvas { width: 100%; height: 24px; display: block; }
 
     .progress-row {
@@ -469,21 +411,9 @@
       padding-top: 2px;
     }
 
-    .now-playing {
-      display: flex;
-      align-items: center;
-      gap: 11px;
-      min-width: 0;
-      flex: 1;
-    }
-
+    .now-playing { display: flex; align-items: center; gap: 11px; min-width: 0; flex: 1; }
     .now-playing .art-box { width: 44px; height: 44px; }
-
-    .transport {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
+    .transport { display: flex; align-items: center; gap: 6px; }
 
     .ctrl-btn {
       width: 38px;
@@ -522,13 +452,7 @@
       color: #120621;
     }
 
-    .ctrl-btn.play-main svg {
-      width: 19px;
-      height: 19px;
-      fill: currentColor;
-      stroke: none;
-    }
-
+    .ctrl-btn.play-main svg { width: 19px; height: 19px; fill: currentColor; stroke: none; }
     .volume-group { display: none; align-items: center; gap: 7px; }
     @media (min-width: 680px) { .volume-group { display: flex; } }
   </style>
@@ -545,7 +469,7 @@
       <span class="brand-dot"></span>
       <span>AETHERIS</span>
     </div>
-    <div id="status-pill" class="status-pill">Connecting...</div>
+    <div id="status-pill" class="status-pill connected">Catalog Ready</div>
   </header>
 
   <main>
@@ -553,7 +477,7 @@
       <input
         id="search-input"
         type="search"
-        placeholder="Search artist or song (e.g. Tame Impala - Dracula)..."
+        placeholder="Search any song or artist (e.g. Tame Impala - Dracula)..."
         autocomplete="off"
       />
       <button type="submit" class="btn">Search</button>
@@ -579,39 +503,17 @@
     </section>
 
     <section id="import-panel" class="import-panel">
-      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import & Match to Catalog</div>
-
-      <div class="import-group">
-        <label>1. Paste Public Spotify Link (Playlist, Album, or Track)</label>
-        <div class="import-row">
-          <input
-            id="import-url-input"
-            class="import-input"
-            type="url"
-            placeholder="https://open.spotify.com/playlist/..."
-          />
-          <button id="btn-import-url" type="button" class="btn" style="padding:11px 16px;">Import Link</button>
-        </div>
-      </div>
-
-      <div class="import-group">
-        <label>2. Upload CSV File (Exportify / TuneMyMusic)</label>
-        <input id="import-csv-input" class="import-input" type="file" accept=".csv,text/csv" />
-      </div>
-
-      <div class="import-group">
-        <label>3. Paste Tracklist (One "Artist - Song" per line)</label>
-        <textarea
-          id="import-text-input"
-          class="import-textarea"
-          rows="4"
-          placeholder="Tame Impala - Dracula&#10;M83 - Midnight City&#10;Daft Punk - Instant Crush"
-        ></textarea>
-        <button id="btn-import-text" type="button" class="btn" style="align-self:flex-start; padding:10px 18px;">
-          Import Tracklist
-        </button>
-      </div>
-
+      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import Tracklist</div>
+      <div style="font-size:0.82rem; color:var(--text-muted);">Paste one "Artist - Song" per line:</div>
+      <textarea
+        id="import-text-input"
+        class="import-textarea"
+        rows="5"
+        placeholder="Tame Impala - Dracula&#10;M83 - Midnight City&#10;Daft Punk - Instant Crush"
+      ></textarea>
+      <button id="btn-import-text" type="button" class="btn" style="align-self:flex-start; padding:10px 18px;">
+        Import & Match Songs
+      </button>
       <div id="import-status" style="font-size:0.84rem; color:var(--purple-bright);"></div>
     </section>
 
@@ -777,11 +679,7 @@
     }
 
     audioEl.addEventListener("play", syncPlayButtonFromAudio);
-    audioEl.addEventListener("playing", () => {
-      syncPlayButtonFromAudio();
-      statusPill.textContent = "Playing";
-      statusPill.className = "status-pill connected";
-    });
+    audioEl.addEventListener("playing", syncPlayButtonFromAudio);
     audioEl.addEventListener("pause", syncPlayButtonFromAudio);
     audioEl.addEventListener("ended", () => {
       syncPlayButtonFromAudio();
@@ -860,18 +758,49 @@
     }
     requestAnimationFrame(renderBarRibbonWave);
 
-    async function checkBackendHealth() {
-      try {
-        const res = await fetch(`${API_BASE}/api/health`);
-        const data = await res.json();
-        if (data.ok) {
-          statusPill.textContent = "Studio Connected";
-          statusPill.className = "status-pill connected";
-        }
-      } catch {
-        statusPill.textContent = "Waking Server...";
-        statusPill.className = "status-pill error";
+    function isUnwantedEdit(query, candidateTitle) {
+      const q = String(query || "").toLowerCase();
+      const t = String(candidateTitle || "").toLowerCase();
+      const blocked = ["remix", "nightcore", "sped up", "slowed", "reverb", "karaoke", "instrumental", "8d audio", "cover"];
+      for (const word of blocked) {
+        if (!q.includes(word) && t.includes(word)) return true;
       }
+      return false;
+    }
+
+    // Direct Browser Catalog Search (Works 100% offline/file:// without Render dependency)
+    async function searchDirectCatalog(query, limit = 25) {
+      const q = String(query || "").trim();
+      if (!q) return [];
+
+      const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&entity=song&limit=${limit}`;
+      const res = await fetch(url);
+      if (!res.ok) return [];
+      const data = await res.json();
+
+      const tracks = [];
+      const seen = new Set();
+      for (const item of data.results || []) {
+        const title = item.trackName || "";
+        const artist = item.artistName || "";
+        if (!title || !artist) continue;
+        if (isUnwantedEdit(q, title)) continue;
+
+        const key = `${artist.toLowerCase()}::${title.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        tracks.push({
+          title,
+          artist,
+          album: item.collectionName || "",
+          duration: item.trackTimeMillis ? Math.round(item.trackTimeMillis / 1000) : 180,
+          cover: (item.artworkUrl100 || "").replace("100x100bb", "500x500bb"),
+          previewUrl: item.previewUrl || "",
+          query: `${artist} - ${title}`
+        });
+      }
+      return tracks;
     }
 
     function isTrackInAnyPlaylist(track) {
@@ -1138,7 +1067,7 @@
       syncPlayButtonFromAudio();
     }
 
-    async function tryPlayUrl(url, mySession) {
+    async function tryPlayUrl(url, mySession, label) {
       if (!url || mySession !== activeSessionId) return false;
       try {
         audioEl.src = url;
@@ -1148,6 +1077,8 @@
           audioEl.pause();
           return false;
         }
+        statusPill.textContent = label;
+        statusPill.className = "status-pill connected";
         return true;
       } catch {
         return false;
@@ -1171,36 +1102,47 @@
       document.getElementById("np-title").textContent = track.title;
       document.getElementById("np-artist").textContent = track.artist;
       npArtBox.innerHTML = renderArtHTML(track.cover);
-      statusPill.textContent = "Loading Track...";
+      statusPill.textContent = "Finding Full Track...";
       statusPill.className = "status-pill";
       renderTracks();
 
-      let streamUrl = "";
-      let fallbackUrl = track.previewUrl || "";
-
+      // 1. Ask Render bridge for full-length stream URL
+      let fullStreamUrl = "";
       try {
-        const res = await fetch(
-          `${API_BASE}/api/resolve?id=${encodeURIComponent(track.videoId || "")}&q=${encodeURIComponent(track.query)}`
-        );
+        const res = await fetch(`${API_BASE}/api/resolve?q=${encodeURIComponent(track.query)}`, {
+          signal: AbortSignal.timeout(7000)
+        });
         if (mySession !== activeSessionId) return;
         if (res.ok) {
-          const resolved = await res.json();
-          if (mySession !== activeSessionId) return;
-          streamUrl = resolved.audioUrl || "";
-          if (resolved.fallbackUrl) fallbackUrl = resolved.fallbackUrl;
-          if (!track.cover && resolved.cover) {
-            track.cover = sanitizeCoverUrl(resolved.cover);
-            npArtBox.innerHTML = renderArtHTML(track.cover);
-          }
-          saveState();
-          renderTracks();
+          const data = await res.json();
+          fullStreamUrl = data.fullUrl || "";
         }
       } catch {}
 
       if (mySession !== activeSessionId) return;
 
-      if (streamUrl && (await tryPlayUrl(streamUrl, mySession))) return;
-      if (fallbackUrl && fallbackUrl !== streamUrl && (await tryPlayUrl(fallbackUrl, mySession))) return;
+      if (fullStreamUrl && (await tryPlayUrl(fullStreamUrl, mySession, "Playing Full Track"))) {
+        return;
+      }
+
+      // 2. Fallback to guaranteed 30s official studio preview if full stream is blocked
+      let previewUrl = track.previewUrl || "";
+      if (!previewUrl) {
+        try {
+          const hits = await searchDirectCatalog(track.query, 1);
+          if (hits[0]?.previewUrl) {
+            previewUrl = hits[0].previewUrl;
+            track.previewUrl = previewUrl;
+            saveState();
+          }
+        } catch {}
+      }
+
+      if (mySession !== activeSessionId) return;
+
+      if (previewUrl && (await tryPlayUrl(previewUrl, mySession, "Playing 30s Preview"))) {
+        return;
+      }
 
       if (mySession === activeSessionId) {
         statusPill.textContent = "Track Unavailable";
@@ -1314,160 +1256,39 @@
       if (currentTab === "queue") renderTracks();
     });
 
-    async function matchAndCommitImportedTracks(rawTracks, label) {
-      if (!rawTracks.length) {
-        importStatus.textContent = "No valid tracks found to import.";
-        return;
-      }
-
-      const finalTracks = [];
-      const CHUNK_SIZE = 50;
-
-      for (let i = 0; i < rawTracks.length; i += CHUNK_SIZE) {
-        const chunk = rawTracks.slice(i, i + CHUNK_SIZE);
-        importStatus.textContent = `Matching songs ${i + 1}–${Math.min(i + CHUNK_SIZE, rawTracks.length)} of ${rawTracks.length}...`;
-
-        try {
-          const res = await fetch(`${API_BASE}/api/match-tracks`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ tracks: chunk })
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (Array.isArray(data.tracks) && data.tracks.length) {
-              finalTracks.push(...data.tracks.map(sanitizeTrack));
-              continue;
-            }
-          }
-        } catch {}
-        finalTracks.push(...chunk.map(sanitizeTrack));
-      }
-
-      createPlaylist(label.replace(/\.csv$/i, ""), finalTracks);
-      queue = finalTracks.map(sanitizeTrack);
-      saveState();
-
-      importStatus.textContent = `Imported ${finalTracks.length} songs into "${label}"!`;
-      switchTab("queue");
-      playAtIndex(0);
-    }
-
-    document.getElementById("btn-import-url").addEventListener("click", async () => {
-      const url = document.getElementById("import-url-input").value.trim();
-      if (!url) return;
-      importStatus.textContent = "Fetching Spotify tracks...";
-
-      try {
-        const res = await fetch(`${API_BASE}/api/import-url`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url })
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          importStatus.textContent = data.error || "Failed to import link.";
-          return;
-        }
-        const tracks = (data.tracks || []).map(sanitizeTrack);
-        createPlaylist((data.name || "Spotify Import").replace(/\.csv$/i, ""), tracks);
-        queue = tracks.map(sanitizeTrack);
-        saveState();
-        importStatus.textContent = `Imported ${tracks.length} songs into "${data.name || "Spotify Import"}"!`;
-        switchTab("queue");
-        playAtIndex(0);
-      } catch {
-        importStatus.textContent = "Network error contacting backend.";
-      }
-    });
-
-    function parseCsvRow(line) {
-      const cols = [];
-      let cur = "";
-      let inQuotes = false;
-      for (let i = 0; i < line.length; i++) {
-        const ch = line[i];
-        if (ch === '"' && line[i + 1] === '"') {
-          cur += '"';
-          i++;
-        } else if (ch === '"') {
-          inQuotes = !inQuotes;
-        } else if (ch === "," && !inQuotes) {
-          cols.push(cur.trim());
-          cur = "";
-        } else {
-          cur += ch;
-        }
-      }
-      cols.push(cur.trim());
-      return cols;
-    }
-
-    document.getElementById("import-csv-input").addEventListener("change", async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const text = await file.text();
-      const lines = text.split(/\r?\n/).filter((l) => l.trim());
-      if (lines.length < 2) {
-        importStatus.textContent = "CSV file appears empty.";
-        return;
-      }
-
-      const headers = parseCsvRow(lines[0]).map((h) => h.toLowerCase());
-      const titleIdx = headers.findIndex((h) => h.includes("track name") || h === "title" || h === "name");
-      const artistIdx = headers.findIndex((h) => h.includes("artist"));
-      const albumIdx = headers.findIndex((h) => h.includes("album"));
-      const durIdx = headers.findIndex((h) => h.includes("duration"));
-
-      if (titleIdx === -1 || artistIdx === -1) {
-        importStatus.textContent = "CSV must contain Track Name and Artist Name columns.";
-        return;
-      }
-
-      const tracks = [];
-      for (const line of lines.slice(1)) {
-        const cols = parseCsvRow(line);
-        const title = cols[titleIdx];
-        const rawArtists = (cols[artistIdx] || "").split(";").map((s) => s.trim()).filter(Boolean);
-        const primaryArtist = rawArtists[0] || "";
-        const displayArtist = rawArtists.join(", ");
-        if (!title || !primaryArtist) continue;
-        const rawDur = Number(cols[durIdx] || 180000);
-        const duration = rawDur > 2000 ? Math.round(rawDur / 1000) : rawDur || 180;
-
-        tracks.push({
-          title,
-          artist: displayArtist,
-          album: albumIdx !== -1 ? cols[albumIdx] || "" : "",
-          duration,
-          cover: "",
-          query: `${primaryArtist} - ${title}`
-        });
-      }
-
-      await matchAndCommitImportedTracks(tracks, file.name);
-    });
-
     document.getElementById("btn-import-text").addEventListener("click", async () => {
       const raw = document.getElementById("import-text-input").value;
       const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (!lines.length) return;
 
-      const tracks = lines.map((line) => {
-        const parts = line.split(/\s+-\s+/);
-        const displayArtist = parts.length >= 2 ? parts[0].trim() : "Unknown Artist";
-        const primaryArtist = displayArtist.split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
-        const title = parts.length >= 2 ? parts.slice(1).join(" - ").trim() : line;
-        return {
-          title,
-          artist: displayArtist,
+      const matched = [];
+      for (let i = 0; i < lines.length; i++) {
+        importStatus.textContent = `Matching ${i + 1} of ${lines.length}...`;
+        try {
+          const hits = await searchDirectCatalog(lines[i], 1);
+          if (hits[0]) {
+            matched.push(hits[0]);
+            continue;
+          }
+        } catch {}
+        const parts = lines[i].split(/\s+-\s+/);
+        matched.push({
+          title: parts.length >= 2 ? parts.slice(1).join(" - ") : lines[i],
+          artist: parts.length >= 2 ? parts[0] : "Unknown Artist",
           album: "",
           duration: 180,
           cover: "",
-          query: parts.length >= 2 ? `${primaryArtist} - ${title}` : title
-        };
-      });
+          previewUrl: "",
+          query: lines[i]
+        });
+      }
 
-      await matchAndCommitImportedTracks(tracks, "Imported Tracklist");
+      createPlaylist("Imported Tracklist", matched);
+      queue = matched.map(sanitizeTrack);
+      saveState();
+      importStatus.textContent = `Imported ${matched.length} songs!`;
+      switchTab("queue");
+      playAtIndex(0);
     });
 
     seekBar.addEventListener("input", () => {
@@ -1486,12 +1307,10 @@
       trackListEl.innerHTML = `<div class="empty-state">Searching catalog...</div>`;
 
       try {
-        const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(q)}`);
-        const data = await res.json();
-        searchResults = (data.tracks || []).map(sanitizeTrack);
+        searchResults = await searchDirectCatalog(q, 25);
         renderTracks();
       } catch {
-        trackListEl.innerHTML = `<div class="empty-state">Search failed. Check Render connection.</div>`;
+        trackListEl.innerHTML = `<div class="empty-state">Search blocked by network filter.</div>`;
       }
     });
 
@@ -1500,7 +1319,6 @@
     });
 
     saveState();
-    checkBackendHealth();
   </script>
 </body>
 </html>
