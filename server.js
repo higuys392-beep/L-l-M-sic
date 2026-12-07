@@ -33,7 +33,7 @@ function setCached(key, data) {
   metadataCache.set(key, { data, ts: Date.now() });
 }
 
-function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
+function fetchWithTimeout(url, options = {}, timeoutMs = 6500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   return fetch(url, { ...options, signal: controller.signal }).finally(() =>
@@ -44,8 +44,10 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
 function parseQueryParts(query) {
   const parts = query.split(/\s+-\s+/);
   if (parts.length >= 2) {
+    const rawArtist = parts[0].trim();
+    const primaryArtist = rawArtist.split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
     return {
-      expectedArtist: parts[0].trim(),
+      expectedArtist: primaryArtist || rawArtist,
       expectedTitle: parts.slice(1).join(" - ").trim()
     };
   }
@@ -91,8 +93,7 @@ function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
   }
 
   if (expectedArtist) {
-    const primaryArtist = expectedArtist.split(",")[0].trim();
-    const normArtist = normalizeText(primaryArtist);
+    const normArtist = normalizeText(expectedArtist);
     if (normArtist && !haystack.includes(normArtist)) {
       return false;
     }
@@ -103,7 +104,7 @@ function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
 
 function scoreOfficialChannel(channelTitle, expectedArtist) {
   const ch = String(channelTitle || "").toLowerCase();
-  const artist = String(expectedArtist || "").split(",")[0].trim().toLowerCase();
+  const artist = String(expectedArtist || "").toLowerCase();
   let score = 0;
   if (ch.includes("- topic")) score += 50;
   if (ch.includes("vevo")) score += 45;
@@ -116,7 +117,11 @@ async function resolveOfficialYouTubeVideoId(query) {
   const apiKey = process.env.YOUTUBE_API_KEY;
   if (!apiKey) return null;
 
-  const { expectedArtist } = parseQueryParts(query);
+  const { expectedArtist, expectedTitle } = parseQueryParts(query);
+  const cleanSearch = expectedArtist
+    ? `${expectedArtist} ${expectedTitle} official audio`
+    : `${expectedTitle} official audio`;
+
   const searchUrl =
     `https://www.googleapis.com/youtube/v3/search` +
     `?part=snippet` +
@@ -124,10 +129,10 @@ async function resolveOfficialYouTubeVideoId(query) {
     `&videoCategoryId=10` +
     `&videoEmbeddable=true` +
     `&maxResults=8` +
-    `&q=${encodeURIComponent(`${query} official audio`)}` +
+    `&q=${encodeURIComponent(cleanSearch)}` +
     `&key=${encodeURIComponent(apiKey)}`;
 
-  const res = await fetchWithTimeout(searchUrl, {}, 7000);
+  const res = await fetchWithTimeout(searchUrl, {}, 6500);
   if (!res.ok) return null;
   const data = await res.json();
 
@@ -143,6 +148,7 @@ async function resolveOfficialYouTubeVideoId(query) {
       videoId: item.id?.videoId,
       title: item.snippet?.title,
       channel: item.snippet?.channelTitle,
+      thumbnail: item.snippet?.thumbnails?.medium?.url || item.snippet?.thumbnails?.default?.url || "",
       score: scoreOfficialChannel(item.snippet?.channelTitle, expectedArtist)
     }))
     .filter((c) => c.videoId)
@@ -153,14 +159,17 @@ async function resolveOfficialYouTubeVideoId(query) {
 
 async function resolveAudiusStream(query) {
   try {
-    const hostsRes = await fetchWithTimeout("https://api.audius.co", {}, 5000);
+    const { expectedArtist, expectedTitle } = parseQueryParts(query);
+    const cleanQuery = expectedArtist ? `${expectedArtist} ${expectedTitle}` : expectedTitle;
+
+    const hostsRes = await fetchWithTimeout("https://api.audius.co", {}, 4500);
     const hostsJson = await hostsRes.json();
     const host = hostsJson.data?.[0] || "https://discoveryprovider.audius.co";
 
     const res = await fetchWithTimeout(
-      `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=10`,
+      `${host}/v1/tracks/search?query=${encodeURIComponent(cleanQuery)}&limit=10`,
       {},
-      7000
+      6000
     );
     if (!res.ok) return null;
     const data = await res.json();
@@ -176,7 +185,10 @@ async function resolveAudiusStream(query) {
     );
 
     if (!track) return null;
-    return `${host}/v1/tracks/${track.id}/stream`;
+    return {
+      audioUrl: `${host}/v1/tracks/${track.id}/stream`,
+      cover: track.artwork?.["480x480"] || track.artwork?.["150x150"] || ""
+    };
   } catch {
     return null;
   }
@@ -237,17 +249,19 @@ app.get("/api/resolve", async (req, res) => {
       type: "youtube_embed",
       videoId: ytMatch.videoId,
       title: ytMatch.title,
-      channel: ytMatch.channel
+      channel: ytMatch.channel,
+      cover: ytMatch.thumbnail
     };
     setCached(key, payload);
     return res.json(payload);
   }
 
-  const audiusUrl = await resolveAudiusStream(q);
-  if (audiusUrl) {
+  const audiusMatch = await resolveAudiusStream(q);
+  if (audiusMatch) {
     const payload = {
       type: "direct_audio",
-      audioUrl: audiusUrl
+      audioUrl: audiusMatch.audioUrl,
+      cover: audiusMatch.cover
     };
     setCached(key, payload);
     return res.json(payload);
@@ -366,14 +380,15 @@ app.post("/api/import-url", async (req, res) => {
     const tracks = items
       .filter((t) => (t.duration_ms || 0) >= MIN_DURATION_SEC * 1000)
       .map((t) => {
-        const artist = (t.artists || []).map((a) => a.name).join(", ") || "Unknown Artist";
+        const primaryArtist = t.artists?.[0]?.name || "Unknown Artist";
+        const displayArtist = (t.artists || []).map((a) => a.name).join(", ") || primaryArtist;
         return {
           title: t.name,
-          artist,
+          artist: displayArtist,
           album: t.album?.name || "",
           duration: Math.round((t.duration_ms || 180000) / 1000),
           cover: t.album?.images?.[0]?.url || "",
-          query: `${artist} - ${t.name}`
+          query: `${primaryArtist} - ${t.name}`
         };
       });
 
@@ -389,12 +404,8 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
-// Session-locked HTTPS YouTube IFrame bridge (prevents stale postMessage race conditions & Error 152/153)
-app.get("/embed/:videoId", (req, res) => {
-  const videoId = String(req.params.videoId || "").replace(/[^a-zA-Z0-9_-]/g, "");
-  const sid = String(req.query.sid || "").replace(/[^a-zA-Z0-9_-]/g, "");
-  if (!videoId) return res.status(400).send("Invalid video ID");
-
+// Persistent HTTPS YouTube IFrame host (supports instant loadVideoById switching without cold-reloading)
+app.get("/embed-host", (req, res) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.send(`<!DOCTYPE html>
 <html>
@@ -411,13 +422,13 @@ app.get("/embed/:videoId", (req, res) => {
   <script>
     let player = null;
     let ready = false;
-    const initialId = ${JSON.stringify(videoId)};
-    const sessionId = ${JSON.stringify(sid)};
+    let activeSid = "";
+    let pendingLoad = null;
     let desiredVol = 85;
 
     function notifyParent(payload) {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ source: "aetheris-embed", sid: sessionId, ...payload }, "*");
+        window.parent.postMessage({ source: "aetheris-embed", sid: activeSid, ...payload }, "*");
       }
     }
 
@@ -425,7 +436,6 @@ app.get("/embed/:videoId", (req, res) => {
       player = new YT.Player("player", {
         width: "220",
         height: "200",
-        videoId: initialId,
         playerVars: {
           autoplay: 1,
           playsinline: 1,
@@ -437,8 +447,12 @@ app.get("/embed/:videoId", (req, res) => {
           onReady: (e) => {
             ready = true;
             e.target.setVolume(desiredVol);
-            e.target.playVideo();
-            notifyParent({ event: "ready" });
+            if (pendingLoad) {
+              activeSid = pendingLoad.sid;
+              e.target.loadVideoById(pendingLoad.videoId);
+              pendingLoad = null;
+            }
+            notifyParent({ event: "host_ready" });
           },
           onStateChange: (e) => {
             notifyParent({ event: "state", state: e.data });
@@ -451,22 +465,37 @@ app.get("/embed/:videoId", (req, res) => {
     };
 
     setInterval(() => {
-      if (ready && player && player.getDuration) {
+      if (ready && player && player.getDuration && activeSid) {
         notifyParent({
           event: "progress",
           currentTime: player.getCurrentTime() || 0,
           duration: player.getDuration() || 0
         });
       }
-    }, 400);
+    }, 350);
 
     window.addEventListener("message", (e) => {
       const msg = e.data;
-      if (!msg || msg.target !== "aetheris-embed" || msg.sid !== sessionId || !ready || !player) return;
+      if (!msg || msg.target !== "aetheris-embed") return;
+
+      if (msg.cmd === "load") {
+        activeSid = msg.sid || "";
+        if (ready && player) {
+          player.setVolume(desiredVol);
+          player.loadVideoById(msg.videoId);
+        } else {
+          pendingLoad = { videoId: msg.videoId, sid: activeSid };
+        }
+        return;
+      }
+
+      if (!ready || !player) return;
       if (msg.cmd === "play") player.playVideo();
       else if (msg.cmd === "pause") player.pauseVideo();
-      else if (msg.cmd === "stop") player.stopVideo();
-      else if (msg.cmd === "seek") player.seekTo(msg.seconds, true);
+      else if (msg.cmd === "stop") {
+        activeSid = "";
+        player.stopVideo();
+      } else if (msg.cmd === "seek") player.seekTo(msg.seconds, true);
       else if (msg.cmd === "volume") {
         desiredVol = msg.volume;
         player.setVolume(desiredVol);
