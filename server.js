@@ -3,7 +3,6 @@ const cors = require("cors");
 const { execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
-const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -18,7 +17,6 @@ const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const MIN_DURATION_SEC = 60;
 const COOKIES_PATH = "/tmp/yt-cookies.txt";
 
-// Write YT_COOKIES environment variable to /tmp/yt-cookies.txt on startup
 function syncCookiesFile() {
   const raw = process.env.YT_COOKIES;
   if (!raw || !raw.trim()) return null;
@@ -135,40 +133,53 @@ function isAuthenticOriginal({ query, candidateTitle, candidateArtist, durationS
   return true;
 }
 
-// 1. Audius Open Streaming API (uses dynamic healthy discovery host)
-async function getAudiusHost() {
+// 1. Audius Open Streaming API (resolves final direct audio node URL)
+async function getAudiusHosts() {
   try {
     const res = await fetchWithTimeout("https://api.audius.co", {}, 5000);
     const json = await res.json();
     if (Array.isArray(json.data) && json.data.length > 0) {
-      return json.data[0];
+      return json.data.slice(0, 3);
     }
   } catch {}
-  return "https://discoveryprovider.audius.co";
+  return ["https://discoveryprovider.audius.co"];
 }
 
 async function resolveViaAudius(query) {
-  const host = await getAudiusHost();
-  const res = await fetchWithTimeout(
-    `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=8`,
-    {},
-    8000
-  );
-  if (!res.ok) throw new Error(`Audius HTTP ${res.status}`);
-  const data = await res.json();
-  const track = (data.data || []).find(t =>
-    isAuthenticOriginal({
-      query,
-      candidateTitle: t.title,
-      candidateArtist: t.user?.name || t.user?.handle || "",
-      durationSec: Number(t.duration || 0)
-    })
-  );
-  if (!track) throw new Error("Audius: no matching track >= 60s");
-  return `${host}/v1/tracks/${track.id}/stream`;
+  const hosts = await getAudiusHosts();
+  for (const host of hosts) {
+    try {
+      const res = await fetchWithTimeout(
+        `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=10`,
+        {},
+        7000
+      );
+      if (!res.ok) continue;
+      const data = await res.json();
+      const track = (data.data || []).find(t =>
+        isAuthenticOriginal({
+          query,
+          candidateTitle: t.title,
+          candidateArtist: t.user?.name || t.user?.handle || "",
+          durationSec: Number(t.duration || 0)
+        })
+      );
+      if (!track) continue;
+
+      // Resolve the final redirected stream URL on the server so mobile <audio> loads immediately
+      const streamEndpoint = `${host}/v1/tracks/${track.id}/stream`;
+      const headRes = await fetchWithTimeout(
+        streamEndpoint,
+        { method: "HEAD", redirect: "follow" },
+        7000
+      );
+      return headRes.url || streamEndpoint;
+    } catch {}
+  }
+  throw new Error("Audius: no matching track >= 60s");
 }
 
-// 2. SoundCloud Full-Length Progressive Stream
+// 2. SoundCloud Full-Length Non-Snipped Progressive Stream
 async function getSoundCloudClientId() {
   if (cachedScClientId && Date.now() - scClientIdFetchedAt < CACHE_TTL_MS) {
     return cachedScClientId;
@@ -197,7 +208,7 @@ async function resolveViaSoundCloud(query) {
   const res = await fetchWithTimeout(
     `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
       query
-    )}&client_id=${clientId}&limit=10`,
+    )}&client_id=${clientId}&limit=15`,
     {},
     7000
   );
@@ -205,6 +216,7 @@ async function resolveViaSoundCloud(query) {
   const data = await res.json();
 
   const fullTrack = (data.collection || []).find(t => {
+    if (t.snipped || t.policy === "SNIP" || t.policy === "BLOCK") return false;
     const hasProgressive = t.media?.transcodings?.some(
       tr => tr.format?.protocol === "progressive"
     );
@@ -219,7 +231,7 @@ async function resolveViaSoundCloud(query) {
     });
   });
 
-  if (!fullTrack) throw new Error("SoundCloud: no matching progressive track >= 60s");
+  if (!fullTrack) throw new Error("SoundCloud: no full-length progressive track >= 60s");
 
   const prog = fullTrack.media.transcodings.find(
     tr => tr.format?.protocol === "progressive"
@@ -234,7 +246,7 @@ async function resolveViaSoundCloud(query) {
   throw new Error("SoundCloud: missing stream URL in transcoding response");
 }
 
-// 3. yt-dlp resolver (ytsearch1 + Node JS runtime + EJS solver + raw output diagnostics)
+// 3. Secondary yt-dlp fallback (runs only when Render's IP is not 429 rate-limited)
 function resolveViaYtDlp(query) {
   return new Promise((resolve, reject) => {
     const localBin = path.join(__dirname, "bin", "yt-dlp");
@@ -247,8 +259,8 @@ function resolveViaYtDlp(query) {
       `ytsearch1:${searchQuery}`,
       "--js-runtimes",
       `node:${process.execPath}`,
-      "--remote-components",
-      "ejs:github",
+      "--extractor-args",
+      "youtube:formats=missing_pot",
       "-f",
       "bestaudio[ext=m4a]/bestaudio",
       "--print",
@@ -260,10 +272,8 @@ function resolveViaYtDlp(query) {
       args.unshift("--cookies", COOKIES_PATH);
     }
 
-    execFile(bin, args, { timeout: 25000 }, (err, stdout, stderr) => {
-      const rawOut = (stdout || "").trim();
-      const lines = rawOut.split(/\r?\n/).filter(Boolean);
-
+    execFile(bin, args, { timeout: 15000 }, (err, stdout, stderr) => {
+      const lines = (stdout || "").trim().split(/\r?\n/).filter(Boolean);
       for (const line of lines) {
         const [title, uploader, durStr, url] = line.split("\t");
         const durationSec = Number(durStr || 0);
@@ -280,17 +290,12 @@ function resolveViaYtDlp(query) {
           return resolve(url);
         }
       }
-
       const cleanErr = (stderr || err?.message || "")
         .split(/\r?\n/)
         .filter(Boolean)
-        .slice(-3)
+        .slice(-2)
         .join(" | ");
-      reject(
-        new Error(
-          `yt-dlp: lines=${lines.length} | out="${rawOut.slice(0, 140)}" | err="${cleanErr}"`
-        )
-      );
+      reject(new Error(`yt-dlp: ${cleanErr || "no verified >= 60s track found"}`));
     });
   });
 }
@@ -305,8 +310,8 @@ async function resolveBestStream(query) {
   const job = (async () => {
     try {
       const result = await Promise.any([
-        resolveViaSoundCloud(query).then(url => ({ url, source: "soundcloud" })),
         resolveViaAudius(query).then(url => ({ url, source: "audius" })),
+        resolveViaSoundCloud(query).then(url => ({ url, source: "soundcloud" })),
         resolveViaYtDlp(query).then(url => ({ url, source: "yt-dlp" }))
       ]);
       setCachedStream(key, result.url, result.source);
@@ -345,7 +350,7 @@ app.get("/api/debug", async (req, res) => {
         : { ok: false, error: sc.reason?.message },
     audius:
       audius.status === "fulfilled"
-        ? { ok: true }
+        ? { ok: true, streamUrl: audius.value }
         : { ok: false, error: audius.reason?.message },
     ytdlp:
       ytdlp.status === "fulfilled"
@@ -372,38 +377,6 @@ app.get("/api/stream", async (req, res) => {
   try {
     const { url, source } = await resolveBestStream(q);
     console.log(`[STREAM OK] "${q}" -> ${source}`);
-
-    // Proxy IP-locked googlevideo URLs directly through Render
-    if (url.includes("googlevideo.com")) {
-      const headers = {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-      };
-      if (req.headers.range) {
-        headers.Range = req.headers.range;
-      }
-
-      const upstream = await fetch(url, { headers });
-      if (!upstream.ok && upstream.status !== 206) {
-        streamCache.delete(q.toLowerCase());
-        return res.status(upstream.status).send("Upstream stream rejected");
-      }
-
-      res.status(upstream.status);
-      for (const h of [
-        "content-type",
-        "content-length",
-        "content-range",
-        "accept-ranges"
-      ]) {
-        const val = upstream.headers.get(h);
-        if (val) res.setHeader(h, val);
-      }
-
-      return Readable.fromWeb(upstream.body).pipe(res);
-    }
-
-    // SoundCloud and Audius URLs work directly via redirect
     res.redirect(302, url);
   } catch (aggErr) {
     const reasons = (aggErr.errors || []).map(e => e.message).join(" ; ");
