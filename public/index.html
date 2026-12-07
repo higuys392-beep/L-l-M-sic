@@ -1103,7 +1103,6 @@
 
     function saveLibraryToStorage() {
       try {
-        // Strip temporary blob: URLs since browsers expire them when a tab closes
         const cleanTracks = state.tracks.map(({ localUrl, ...rest }) => rest);
         localStorage.setItem(LIBRARY_STORAGE_KEY, JSON.stringify(cleanTracks));
       } catch (e) {
@@ -1328,6 +1327,19 @@
         });
     }
 
+    // Reject any audio stream under 60 seconds and skip cleanly
+    audio.addEventListener("loadedmetadata", () => {
+      if (audio.duration && Number.isFinite(audio.duration) && audio.duration < 60) {
+        audio.pause();
+        const shortTitle = state.tracks[state.currentIndex]?.title || "Track";
+        showToast(`Skipped "${shortTitle}" (under 1:00)`);
+        if (state.tracks.length > 1) {
+          playTrackByIndex((state.currentIndex + 1) % state.tracks.length);
+        }
+      }
+    });
+
+    // Distinguish between unverified/missing track (404) and Render server sleep
     audio.addEventListener("error", async () => {
       setPlayButtonState(false);
       renderTracks();
@@ -1338,7 +1350,7 @@
         clearTimeout(timer);
         if (ping.ok) {
           const failedTitle = state.tracks[state.currentIndex]?.title || "Track";
-          showToast(`Track unavailable: "${failedTitle}" — skipping...`);
+          showToast(`No full original found for "${failedTitle}" — skipping...`);
           setTimeout(() => {
             if (state.tracks.length > 1) {
               playTrackByIndex((state.currentIndex + 1) % state.tracks.length);
