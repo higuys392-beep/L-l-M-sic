@@ -6,7 +6,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors({ origin: "*" }));
-app.use(express.json({ limit: "10mb" }));
+app.use(express.json({ limit: "25mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const metadataCache = new Map();
@@ -27,7 +27,7 @@ function getCached(key) {
 }
 
 function setCached(key, data) {
-  if (metadataCache.size > 3000) {
+  if (metadataCache.size > 5000) {
     metadataCache.delete(metadataCache.keys().next().value);
   }
   metadataCache.set(key, { data, ts: Date.now() });
@@ -63,7 +63,6 @@ function normalizeText(str) {
     .trim();
 }
 
-// Snap any raw imported track ("Artist - Title") to the identical official song in the main catalog
 async function matchCanonicalCatalogTrack(rawQuery, fallbackTrack = {}) {
   const cleanSearch = normalizeText(rawQuery.replace(/\s+-\s+/g, " "));
   if (!cleanSearch) return fallbackTrack;
@@ -87,7 +86,6 @@ async function matchCanonicalCatalogTrack(rawQuery, fallbackTrack = {}) {
     const normTitle = normalizeText(expectedTitle);
     const normArtist = normalizeText(expectedArtist);
 
-    // Pick best matching original version (penalizing remixes unless requested)
     const wantRemix = /\b(remix|rmx|slowed|sped up|nightcore|cover)\b/i.test(rawQuery);
     const scored = results
       .map((item) => {
@@ -157,7 +155,6 @@ function scoreCandidate(item, expectedArtist, expectedTitle) {
   const normTitle = normalizeText(expectedTitle);
   let score = 0;
 
-  // Prefer official audio/lyric uploads alongside artist channels so if VEVO blocks embed, fallback plays
   if (title.includes("official audio") || title.includes("lyrics") || title.includes("audio")) score += 45;
   if (ch.includes("- topic")) score += 40;
   if (artist && ch === artist) score += 35;
@@ -196,7 +193,6 @@ async function resolveOriginalYouTubeCandidates(query) {
 
   let items = await queryYouTubeSearch(primaryQuery, apiKey);
 
-  // Secondary broader search if "official audio" returned too few results
   if (items.length < 3) {
     const plainQuery = expectedArtist ? `${expectedArtist} - ${expectedTitle}` : expectedTitle;
     const extraItems = await queryYouTubeSearch(plainQuery, apiKey);
@@ -312,13 +308,13 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// New endpoint: Match uploaded/imported track queries against the main search catalog
+// Uncapped catalog matcher for uploaded CSV / tracklists
 app.post("/api/match-tracks", async (req, res) => {
-  const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks.slice(0, 150) : [];
+  const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
   if (!rawTracks.length) return res.json({ tracks: [] });
 
   const matched = [];
-  const BATCH_SIZE = 6;
+  const BATCH_SIZE = 10;
   for (let i = 0; i < rawTracks.length; i += BATCH_SIZE) {
     const slice = rawTracks.slice(i, i + BATCH_SIZE);
     const results = await Promise.all(
@@ -336,7 +332,6 @@ app.get("/api/resolve", async (req, res) => {
   const rawQ = String(req.query.q || "").trim();
   if (!rawQ) return res.status(400).json({ error: "Missing query" });
 
-  // First normalize through the main search catalog so raw queries match the exact official song
   const canonical = await matchCanonicalCatalogTrack(rawQ, { query: rawQ });
   const q = canonical.query || rawQ;
 
@@ -432,7 +427,7 @@ app.post("/api/import-url", async (req, res) => {
       }
 
       let nextUrl = `https://api.spotify.com/v1/playlists/${id}/tracks?limit=100`;
-      while (nextUrl && items.length < 300) {
+      while (nextUrl && items.length < 2000) {
         const pageRes = await fetchWithTimeout(
           nextUrl,
           { headers: { Authorization: `Bearer ${token}` } },
@@ -495,10 +490,9 @@ app.post("/api/import-url", async (req, res) => {
       });
     }
 
-    // Match every imported Spotify track against the main catalog search engine
     const tracks = [];
-    for (let i = 0; i < rawTracks.length; i += 6) {
-      const batch = rawTracks.slice(i, i + 6);
+    for (let i = 0; i < rawTracks.length; i += 10) {
+      const batch = rawTracks.slice(i, i + 10);
       const matched = await Promise.all(
         batch.map((t) => matchCanonicalCatalogTrack(t.query, t))
       );
@@ -511,8 +505,10 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
+// HTTPS Embed Proxy Host (sends valid HTTPS Referer to YouTube even when parent page is file://)
 app.get("/embed-host", (req, res) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("Access-Control-Allow-Origin", "*");
   res.send(`<!DOCTYPE html>
 <html>
 <head>
@@ -543,12 +539,14 @@ app.get("/embed-host", (req, res) => {
         width: "220",
         height: "200",
         videoId: "jfKfPfyJRdk",
+        host: "https://www.youtube-nocookie.com",
         playerVars: {
           autoplay: 0,
           playsinline: 1,
           rel: 0,
           modestbranding: 1,
-          enablejsapi: 1
+          enablejsapi: 1,
+          origin: window.location.origin
         },
         events: {
           onReady: (e) => {
