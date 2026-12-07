@@ -234,7 +234,7 @@ async function resolveViaSoundCloud(query) {
   throw new Error("SoundCloud: missing stream URL in transcoding response");
 }
 
-// 3. yt-dlp resolver using Render's built-in Node.js runtime (--js-runtimes node)
+// 3. yt-dlp resolver (ytsearch1 + Node JS runtime + EJS solver + raw output diagnostics)
 function resolveViaYtDlp(query) {
   return new Promise((resolve, reject) => {
     const localBin = path.join(__dirname, "bin", "yt-dlp");
@@ -244,9 +244,11 @@ function resolveViaYtDlp(query) {
       : `${query} official audio`;
 
     const args = [
-      `ytsearch3:${searchQuery}`,
+      `ytsearch1:${searchQuery}`,
       "--js-runtimes",
       `node:${process.execPath}`,
+      "--remote-components",
+      "ejs:github",
       "-f",
       "bestaudio[ext=m4a]/bestaudio",
       "--print",
@@ -258,8 +260,9 @@ function resolveViaYtDlp(query) {
       args.unshift("--cookies", COOKIES_PATH);
     }
 
-    execFile(bin, args, { timeout: 15000 }, (err, stdout, stderr) => {
-      const lines = (stdout || "").trim().split(/\r?\n/).filter(Boolean);
+    execFile(bin, args, { timeout: 25000 }, (err, stdout, stderr) => {
+      const rawOut = (stdout || "").trim();
+      const lines = rawOut.split(/\r?\n/).filter(Boolean);
 
       for (const line of lines) {
         const [title, uploader, durStr, url] = line.split("\t");
@@ -278,12 +281,16 @@ function resolveViaYtDlp(query) {
         }
       }
 
-      const cleanErr = (stderr || err?.message || "no matching tracks")
+      const cleanErr = (stderr || err?.message || "")
         .split(/\r?\n/)
-        .filter(l => l.includes("ERROR:") || l.includes("WARNING:"))
-        .slice(-2)
+        .filter(Boolean)
+        .slice(-3)
         .join(" | ");
-      reject(new Error(`yt-dlp: ${cleanErr || "no verified >= 60s track found"}`));
+      reject(
+        new Error(
+          `yt-dlp: lines=${lines.length} | out="${rawOut.slice(0, 140)}" | err="${cleanErr}"`
+        )
+      );
     });
   });
 }
