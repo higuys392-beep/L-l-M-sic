@@ -11,7 +11,7 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const metadataCache = new Map();
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const MIN_DURATION_SEC = 60;
+const MIN_DURATION_SEC = 45;
 
 let spotifyToken = null;
 let spotifyTokenExpiresAt = 0;
@@ -63,54 +63,71 @@ function normalizeText(str) {
     .trim();
 }
 
-function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
+function isAcceptableMatch({ query, candidateTitle, candidateChannel }) {
   const qLower = query.toLowerCase();
   const combined = `${String(candidateTitle || "").toLowerCase()} ${String(
     candidateChannel || ""
   ).toLowerCase()}`;
 
-  const bannedTerms = [
-    "remix", "rmx", "cover", "nightcore", "slowed", "sped up", "speed up",
-    "reverb", "karaoke", "instrumental", "tribute", "8d", "bootleg",
-    "mashup", "parody", "edit", "flip", "rework", "live", "acoustic",
-    "demo", "session", "lo-fi", "lofi", "pitched", "bass boosted"
+  // Only filter out unwanted edits if the user didn't explicitly ask for them
+  const unwantedEdits = [
+    "nightcore", "slowed", "sped up", "speed up",
+    "karaoke", "8d", "parody", "reaction", "review", "tutorial"
   ];
 
-  for (const term of bannedTerms) {
+  for (const term of unwantedEdits) {
     if (!qLower.includes(term) && combined.includes(term)) {
       return false;
     }
   }
 
-  const { expectedArtist, expectedTitle } = parseQueryParts(query);
+  const { expectedTitle } = parseQueryParts(query);
   const haystack = `${normalizeText(candidateChannel)} ${normalizeText(candidateTitle)}`;
 
   const titleWords = normalizeText(expectedTitle)
     .split(" ")
     .filter((w) => w.length > 2);
-  if (titleWords.length > 0 && !titleWords.every((w) => haystack.includes(w))) {
-    return false;
-  }
 
-  if (expectedArtist) {
-    const normArtist = normalizeText(expectedArtist);
-    if (normArtist && !haystack.includes(normArtist)) {
-      return false;
-    }
+  if (titleWords.length > 0) {
+    const matchedCount = titleWords.filter((w) => haystack.includes(w)).length;
+    if (matchedCount === 0) return false;
   }
 
   return true;
 }
 
-function scoreOfficialChannel(channelTitle, expectedArtist) {
-  const ch = String(channelTitle || "").toLowerCase();
-  const artist = String(expectedArtist || "").toLowerCase();
+function scoreCandidate(item, expectedArtist, expectedTitle) {
+  const title = String(item.snippet?.title || "").toLowerCase();
+  const ch = String(item.snippet?.channelTitle || "").toLowerCase();
+  const artist = normalizeText(expectedArtist);
+  const normTitle = normalizeText(expectedTitle);
   let score = 0;
+
   if (ch.includes("- topic")) score += 50;
   if (ch.includes("vevo")) score += 45;
+  if (title.includes("official audio") || title.includes("official video")) score += 30;
   if (artist && ch === artist) score += 40;
-  if (artist && ch.includes(artist)) score += 20;
+  if (artist && (ch.includes(artist) || title.includes(artist))) score += 25;
+  if (normTitle && normalizeText(title).includes(normTitle)) score += 20;
+  if (title.includes("live") || title.includes("instrumental")) score -= 15;
+
   return score;
+}
+
+async function queryYouTubeSearch(searchQuery, apiKey) {
+  const searchUrl =
+    `https://www.googleapis.com/youtube/v3/search` +
+    `?part=snippet` +
+    `&type=video` +
+    `&videoEmbeddable=true` +
+    `&maxResults=8` +
+    `&q=${encodeURIComponent(searchQuery)}` +
+    `&key=${encodeURIComponent(apiKey)}`;
+
+  const res = await fetchWithTimeout(searchUrl, {}, 6500);
+  if (!res.ok) return [];
+  const data = await res.json();
+  return data.items || [];
 }
 
 async function resolveOfficialYouTubeVideoId(query) {
@@ -118,27 +135,24 @@ async function resolveOfficialYouTubeVideoId(query) {
   if (!apiKey) return null;
 
   const { expectedArtist, expectedTitle } = parseQueryParts(query);
-  const cleanSearch = expectedArtist
-    ? `${expectedArtist} ${expectedTitle} official audio`
-    : `${expectedTitle} official audio`;
+  const primaryQuery = expectedArtist
+    ? `${expectedArtist} - ${expectedTitle}`
+    : expectedTitle;
 
-  const searchUrl =
-    `https://www.googleapis.com/youtube/v3/search` +
-    `?part=snippet` +
-    `&type=video` +
-    `&videoCategoryId=10` +
-    `&videoEmbeddable=true` +
-    `&maxResults=8` +
-    `&q=${encodeURIComponent(cleanSearch)}` +
-    `&key=${encodeURIComponent(apiKey)}`;
+  // Pass 1: Exact artist + title
+  let items = await queryYouTubeSearch(primaryQuery, apiKey);
 
-  const res = await fetchWithTimeout(searchUrl, {}, 6500);
-  if (!res.ok) return null;
-  const data = await res.json();
+  // Pass 2: Fallback without punctuation/extra tags if Pass 1 was empty
+  if (!items.length && expectedTitle) {
+    const cleanFallback = `${normalizeText(expectedArtist)} ${normalizeText(expectedTitle)}`.trim();
+    if (cleanFallback && cleanFallback !== primaryQuery.toLowerCase()) {
+      items = await queryYouTubeSearch(cleanFallback, apiKey);
+    }
+  }
 
-  const candidates = (data.items || [])
+  const candidates = items
     .filter((item) =>
-      isAuthenticOriginal({
+      isAcceptableMatch({
         query,
         candidateTitle: item.snippet?.title,
         candidateChannel: item.snippet?.channelTitle
@@ -152,12 +166,17 @@ async function resolveOfficialYouTubeVideoId(query) {
         item.snippet?.thumbnails?.medium?.url ||
         item.snippet?.thumbnails?.default?.url ||
         "",
-      score: scoreOfficialChannel(item.snippet?.channelTitle, expectedArtist)
+      score: scoreCandidate(item, expectedArtist, expectedTitle)
     }))
     .filter((c) => c.videoId)
     .sort((a, b) => b.score - a.score);
 
-  return candidates[0] || null;
+  return candidates[0] || items[0] && {
+    videoId: items[0].id?.videoId,
+    title: items[0].snippet?.title,
+    channel: items[0].snippet?.channelTitle,
+    thumbnail: items[0].snippet?.thumbnails?.medium?.url || ""
+  } || null;
 }
 
 async function resolveAudiusStream(query) {
@@ -182,7 +201,7 @@ async function resolveAudiusStream(query) {
     const track = (data.data || []).find(
       (t) =>
         Number(t.duration || 0) >= MIN_DURATION_SEC &&
-        isAuthenticOriginal({
+        isAcceptableMatch({
           query,
           candidateTitle: t.title,
           candidateChannel: t.user?.name || t.user?.handle || ""
@@ -249,7 +268,7 @@ app.get("/api/resolve", async (req, res) => {
   if (cached) return res.json(cached);
 
   const ytMatch = await resolveOfficialYouTubeVideoId(q);
-  if (ytMatch) {
+  if (ytMatch && ytMatch.videoId) {
     const payload = {
       type: "youtube_embed",
       videoId: ytMatch.videoId,
@@ -272,7 +291,7 @@ app.get("/api/resolve", async (req, res) => {
     return res.json(payload);
   }
 
-  res.status(404).json({ error: "No verified original track found" });
+  res.status(404).json({ error: "No matching track found" });
 });
 
 app.get("/api/search", async (req, res) => {
@@ -410,7 +429,7 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
-// Persistent HTTPS YouTube IFrame host initialized with a valid bootstrap videoId (prevents Error 2)
+// Persistent HTTPS YouTube IFrame host
 app.get("/embed-host", (req, res) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.send(`<!DOCTYPE html>
