@@ -389,7 +389,7 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
-// HTTPS-hosted youtube-nocookie IFrame bridge to prevent Error 152-4 and Error 153 on file:// clients
+// HTTPS-hosted YouTube IFrame bridge with postMessage control & auto-next telemetry
 app.get("/embed/:videoId", (req, res) => {
   const videoId = String(req.params.videoId || "").replace(/[^a-zA-Z0-9_-]/g, "");
   if (!videoId) return res.status(400).send("Invalid video ID");
@@ -410,7 +410,7 @@ app.get("/embed/:videoId", (req, res) => {
   <script>
     let player = null;
     let ready = false;
-    let pendingId = ${JSON.stringify(videoId)};
+    const initialId = ${JSON.stringify(videoId)};
     let desiredVol = 85;
 
     function notifyParent(payload) {
@@ -421,10 +421,9 @@ app.get("/embed/:videoId", (req, res) => {
 
     window.onYouTubeIframeAPIReady = function () {
       player = new YT.Player("player", {
-        width: "100%",
-        height: "100%",
-        host: "https://www.youtube-nocookie.com",
-        videoId: pendingId,
+        width: "220",
+        height: "200",
+        videoId: initialId,
         playerVars: {
           autoplay: 1,
           playsinline: 1,
@@ -457,25 +456,18 @@ app.get("/embed/:videoId", (req, res) => {
           duration: player.getDuration() || 0
         });
       }
-    }, 450);
+    }, 400);
 
     window.addEventListener("message", (e) => {
       const msg = e.data;
-      if (!msg || msg.target !== "aetheris-embed") return;
-      if (msg.cmd === "load") {
-        if (ready && player) player.loadVideoById(msg.videoId);
-        else pendingId = msg.videoId;
-      } else if (msg.cmd === "play" && ready && player) {
-        player.playVideo();
-      } else if (msg.cmd === "pause" && ready && player) {
-        player.pauseVideo();
-      } else if (msg.cmd === "stop" && ready && player) {
-        player.stopVideo();
-      } else if (msg.cmd === "seek" && ready && player) {
-        player.seekTo(msg.seconds, true);
-      } else if (msg.cmd === "volume") {
+      if (!msg || msg.target !== "aetheris-embed" || !ready || !player) return;
+      if (msg.cmd === "play") player.playVideo();
+      else if (msg.cmd === "pause") player.pauseVideo();
+      else if (msg.cmd === "stop") player.stopVideo();
+      else if (msg.cmd === "seek") player.seekTo(msg.seconds, true);
+      else if (msg.cmd === "volume") {
         desiredVol = msg.volume;
-        if (ready && player) player.setVolume(desiredVol);
+        player.setVolume(desiredVol);
       }
     });
   </script>
