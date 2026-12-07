@@ -1,8 +1,6 @@
 const express = require("express");
 const cors = require("cors");
-const { execFile } = require("child_process");
 const path = require("path");
-const fs = require("fs");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -11,45 +9,28 @@ app.use(cors({ origin: "*" }));
 app.use(express.json({ limit: "10mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-const streamCache = new Map();
-const inFlight = new Map();
-const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const metadataCache = new Map();
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MIN_DURATION_SEC = 60;
-const COOKIES_PATH = "/tmp/yt-cookies.txt";
 
-function syncCookiesFile() {
-  const raw = process.env.YT_COOKIES;
-  if (!raw || !raw.trim()) return null;
-  const normalized = raw.replace(/\r\n/g, "\n").trim() + "\n";
-  fs.writeFileSync(COOKIES_PATH, normalized, { mode: 0o600 });
-  return COOKIES_PATH;
-}
-
-if (syncCookiesFile()) {
-  console.log("Loaded YT_COOKIES into", COOKIES_PATH);
-}
-
-let cachedScClientId = null;
-let scClientIdFetchedAt = 0;
-
-function getCachedStream(key) {
-  const entry = streamCache.get(key);
+function getCached(key) {
+  const entry = metadataCache.get(key);
   if (!entry) return null;
   if (Date.now() - entry.ts > CACHE_TTL_MS) {
-    streamCache.delete(key);
+    metadataCache.delete(key);
     return null;
   }
-  return entry;
+  return entry.data;
 }
 
-function setCachedStream(key, url, source) {
-  if (streamCache.size > 3000) {
-    streamCache.delete(streamCache.keys().next().value);
+function setCached(key, data) {
+  if (metadataCache.size > 3000) {
+    metadataCache.delete(metadataCache.keys().next().value);
   }
-  streamCache.set(key, { url, source, ts: Date.now() });
+  metadataCache.set(key, { data, ts: Date.now() });
 }
 
-function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+function fetchWithTimeout(url, options = {}, timeoutMs = 7000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   return fetch(url, { ...options, signal: controller.signal }).finally(() =>
@@ -61,11 +42,11 @@ function parseQueryParts(query) {
   const parts = query.split(/\s+-\s+/);
   if (parts.length >= 2) {
     return {
-      expectedArtist: parts[0].trim().toLowerCase(),
-      expectedTitle: parts.slice(1).join(" - ").trim().toLowerCase()
+      expectedArtist: parts[0].trim(),
+      expectedTitle: parts.slice(1).join(" - ").trim()
     };
   }
-  return { expectedArtist: "", expectedTitle: query.trim().toLowerCase() };
+  return { expectedArtist: "", expectedTitle: query.trim() };
 }
 
 function normalizeText(str) {
@@ -77,55 +58,39 @@ function normalizeText(str) {
     .trim();
 }
 
-function isAuthenticOriginal({ query, candidateTitle, candidateArtist, durationSec }) {
-  if (!durationSec || durationSec < MIN_DURATION_SEC) return false;
-
+// Strict original-version filter (blocks remixes, slowed/reverb, covers, live edits)
+function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
   const qLower = query.toLowerCase();
   const combined = `${String(candidateTitle || "").toLowerCase()} ${String(
-    candidateArtist || ""
+    candidateChannel || ""
   ).toLowerCase()}`;
 
-  const bannedWords = [
-    "remix",
-    "cover",
-    "nightcore",
-    "slowed",
-    "sped up",
-    "speed up",
-    "reverb",
-    "karaoke",
-    "instrumental",
-    "tribute",
-    "8d audio",
-    "bootleg",
-    "mashup",
-    "parody"
+  const bannedTerms = [
+    "remix", "rmx", "cover", "nightcore", "slowed", "sped up", "speed up",
+    "reverb", "karaoke", "instrumental", "tribute", "8d", "bootleg",
+    "mashup", "parody", "edit", "flip", "rework", "live", "acoustic",
+    "demo", "session", "lo-fi", "lofi", "pitched", "bass boosted"
   ];
 
-  for (const word of bannedWords) {
-    if (!qLower.includes(word) && combined.includes(word)) {
+  for (const term of bannedTerms) {
+    if (!qLower.includes(term) && combined.includes(term)) {
       return false;
     }
   }
 
   const { expectedArtist, expectedTitle } = parseQueryParts(query);
-  const haystack = `${normalizeText(candidateArtist)} ${normalizeText(candidateTitle)}`;
+  const haystack = `${normalizeText(candidateChannel)} ${normalizeText(candidateTitle)}`;
 
-  if (expectedTitle) {
-    const titleWords = normalizeText(expectedTitle)
-      .split(" ")
-      .filter(w => w.length > 2);
-    if (titleWords.length > 0) {
-      const matched = titleWords.filter(w => haystack.includes(w));
-      if (matched.length / titleWords.length < 0.5) return false;
-    }
+  const titleWords = normalizeText(expectedTitle)
+    .split(" ")
+    .filter((w) => w.length > 2);
+  if (titleWords.length > 0 && !titleWords.every((w) => haystack.includes(w))) {
+    return false;
   }
 
   if (expectedArtist) {
-    const artistTokens = normalizeText(expectedArtist)
-      .split(" ")
-      .filter(w => w.length > 2 && w !== "the");
-    if (artistTokens.length > 0 && !artistTokens.some(tok => haystack.includes(tok))) {
+    const normArtist = normalizeText(expectedArtist);
+    if (normArtist && !haystack.includes(normArtist)) {
       return false;
     }
   }
@@ -133,258 +98,133 @@ function isAuthenticOriginal({ query, candidateTitle, candidateArtist, durationS
   return true;
 }
 
-// 1. Audius Open Streaming API (resolves final direct audio node URL)
-async function getAudiusHosts() {
-  try {
-    const res = await fetchWithTimeout("https://api.audius.co", {}, 5000);
-    const json = await res.json();
-    if (Array.isArray(json.data) && json.data.length > 0) {
-      return json.data.slice(0, 3);
-    }
-  } catch {}
-  return ["https://discoveryprovider.audius.co"];
+// Score official Topic / VEVO / Artist channels above third-party uploaders
+function scoreOfficialChannel(channelTitle, expectedArtist) {
+  const ch = String(channelTitle || "").toLowerCase();
+  const artist = String(expectedArtist || "").toLowerCase();
+  let score = 0;
+  if (ch.includes("- topic")) score += 50;
+  if (ch.includes("vevo")) score += 45;
+  if (artist && ch === artist) score += 40;
+  if (artist && ch.includes(artist)) score += 20;
+  return score;
 }
 
-async function resolveViaAudius(query) {
-  const hosts = await getAudiusHosts();
-  for (const host of hosts) {
-    try {
-      const res = await fetchWithTimeout(
-        `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=10`,
-        {},
-        7000
-      );
-      if (!res.ok) continue;
-      const data = await res.json();
-      const track = (data.data || []).find(t =>
+// Official YouTube Data API v3 Metadata Lookup (Music Category 10, Embeddable)
+async function resolveOfficialYouTubeVideoId(query) {
+  const apiKey = process.env.YOUTUBE_API_KEY;
+  if (!apiKey) return null;
+
+  const { expectedArtist } = parseQueryParts(query);
+  const searchUrl =
+    `https://www.googleapis.com/youtube/v3/search` +
+    `?part=snippet` +
+    `&type=video` +
+    `&videoCategoryId=10` +
+    `&videoEmbeddable=true` +
+    `&maxResults=8` +
+    `&q=${encodeURIComponent(`${query} official audio`)}` +
+    `&key=${encodeURIComponent(apiKey)}`;
+
+  const res = await fetchWithTimeout(searchUrl, {}, 7000);
+  if (!res.ok) return null;
+  const data = await res.json();
+
+  const candidates = (data.items || [])
+    .filter((item) =>
+      isAuthenticOriginal({
+        query,
+        candidateTitle: item.snippet?.title,
+        candidateChannel: item.snippet?.channelTitle
+      })
+    )
+    .map((item) => ({
+      videoId: item.id?.videoId,
+      title: item.snippet?.title,
+      channel: item.snippet?.channelTitle,
+      score: scoreOfficialChannel(item.snippet?.channelTitle, expectedArtist)
+    }))
+    .filter((c) => c.videoId)
+    .sort((a, b) => b.score - a.score);
+
+  return candidates[0] || null;
+}
+
+// Fallback: Open-catalog Audius stream URL for tracks with public stream endpoints
+async function resolveAudiusStream(query) {
+  try {
+    const hostsRes = await fetchWithTimeout("https://api.audius.co", {}, 5000);
+    const hostsJson = await hostsRes.json();
+    const host = hostsJson.data?.[0] || "https://discoveryprovider.audius.co";
+
+    const res = await fetchWithTimeout(
+      `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&limit=10`,
+      {},
+      7000
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+
+    const track = (data.data || []).find(
+      (t) =>
+        Number(t.duration || 0) >= MIN_DURATION_SEC &&
         isAuthenticOriginal({
           query,
           candidateTitle: t.title,
-          candidateArtist: t.user?.name || t.user?.handle || "",
-          durationSec: Number(t.duration || 0)
+          candidateChannel: t.user?.name || t.user?.handle || ""
         })
-      );
-      if (!track) continue;
-
-      // Resolve the final redirected stream URL on the server so mobile <audio> loads immediately
-      const streamEndpoint = `${host}/v1/tracks/${track.id}/stream`;
-      const headRes = await fetchWithTimeout(
-        streamEndpoint,
-        { method: "HEAD", redirect: "follow" },
-        7000
-      );
-      return headRes.url || streamEndpoint;
-    } catch {}
-  }
-  throw new Error("Audius: no matching track >= 60s");
-}
-
-// 2. SoundCloud Full-Length Non-Snipped Progressive Stream
-async function getSoundCloudClientId() {
-  if (cachedScClientId && Date.now() - scClientIdFetchedAt < CACHE_TTL_MS) {
-    return cachedScClientId;
-  }
-  const homeRes = await fetchWithTimeout("https://soundcloud.com", {}, 7000);
-  const html = await homeRes.text();
-  const scriptUrls = [
-    ...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)
-  ].map(m => m[0]);
-
-  for (const scriptUrl of scriptUrls.slice(-4)) {
-    const jsRes = await fetchWithTimeout(scriptUrl, {}, 7000);
-    const js = await jsRes.text();
-    const match = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{32})"/);
-    if (match) {
-      cachedScClientId = match[1];
-      scClientIdFetchedAt = Date.now();
-      return cachedScClientId;
-    }
-  }
-  throw new Error("SoundCloud: failed to extract client_id");
-}
-
-async function resolveViaSoundCloud(query) {
-  const clientId = await getSoundCloudClientId();
-  const res = await fetchWithTimeout(
-    `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
-      query
-    )}&client_id=${clientId}&limit=15`,
-    {},
-    7000
-  );
-  if (!res.ok) throw new Error(`SoundCloud search HTTP ${res.status}`);
-  const data = await res.json();
-
-  const fullTrack = (data.collection || []).find(t => {
-    if (t.snipped || t.policy === "SNIP" || t.policy === "BLOCK") return false;
-    const hasProgressive = t.media?.transcodings?.some(
-      tr => tr.format?.protocol === "progressive"
     );
-    if (!hasProgressive) return false;
 
-    const artistName = t.publisher_metadata?.artist || t.user?.username || "";
-    return isAuthenticOriginal({
-      query,
-      candidateTitle: t.title,
-      candidateArtist: artistName,
-      durationSec: Math.round((t.duration || 0) / 1000)
-    });
-  });
-
-  if (!fullTrack) throw new Error("SoundCloud: no full-length progressive track >= 60s");
-
-  const prog = fullTrack.media.transcodings.find(
-    tr => tr.format?.protocol === "progressive"
-  );
-  const metaRes = await fetchWithTimeout(
-    `${prog.url}?client_id=${clientId}`,
-    {},
-    7000
-  );
-  const meta = await metaRes.json();
-  if (meta.url) return meta.url;
-  throw new Error("SoundCloud: missing stream URL in transcoding response");
-}
-
-// 3. Secondary yt-dlp fallback (runs only when Render's IP is not 429 rate-limited)
-function resolveViaYtDlp(query) {
-  return new Promise((resolve, reject) => {
-    const localBin = path.join(__dirname, "bin", "yt-dlp");
-    const bin = fs.existsSync(localBin) ? localBin : "yt-dlp";
-    const searchQuery = query.toLowerCase().includes("official")
-      ? query
-      : `${query} official audio`;
-
-    const args = [
-      `ytsearch1:${searchQuery}`,
-      "--js-runtimes",
-      `node:${process.execPath}`,
-      "--extractor-args",
-      "youtube:formats=missing_pot",
-      "-f",
-      "bestaudio[ext=m4a]/bestaudio",
-      "--print",
-      "%(title)s\t%(uploader)s\t%(duration)s\t%(url)s",
-      "--no-playlist"
-    ];
-
-    if (fs.existsSync(COOKIES_PATH)) {
-      args.unshift("--cookies", COOKIES_PATH);
-    }
-
-    execFile(bin, args, { timeout: 15000 }, (err, stdout, stderr) => {
-      const lines = (stdout || "").trim().split(/\r?\n/).filter(Boolean);
-      for (const line of lines) {
-        const [title, uploader, durStr, url] = line.split("\t");
-        const durationSec = Number(durStr || 0);
-        if (
-          url &&
-          url.startsWith("http") &&
-          isAuthenticOriginal({
-            query,
-            candidateTitle: title,
-            candidateArtist: uploader,
-            durationSec
-          })
-        ) {
-          return resolve(url);
-        }
-      }
-      const cleanErr = (stderr || err?.message || "")
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .slice(-2)
-        .join(" | ");
-      reject(new Error(`yt-dlp: ${cleanErr || "no verified >= 60s track found"}`));
-    });
-  });
-}
-
-async function resolveBestStream(query) {
-  const key = query.trim().toLowerCase();
-  const cached = getCachedStream(key);
-  if (cached) return cached;
-
-  if (inFlight.has(key)) return inFlight.get(key);
-
-  const job = (async () => {
-    try {
-      const result = await Promise.any([
-        resolveViaAudius(query).then(url => ({ url, source: "audius" })),
-        resolveViaSoundCloud(query).then(url => ({ url, source: "soundcloud" })),
-        resolveViaYtDlp(query).then(url => ({ url, source: "yt-dlp" }))
-      ]);
-      setCachedStream(key, result.url, result.source);
-      return result;
-    } finally {
-      inFlight.delete(key);
-    }
-  })();
-
-  inFlight.set(key, job);
-  return job;
+    if (!track) return null;
+    return `${host}/v1/tracks/${track.id}/stream`;
+  } catch {
+    return null;
+  }
 }
 
 app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
-    cookiesLoaded: fs.existsSync(COOKIES_PATH),
-    cachedTracks: streamCache.size
+    youtubeApiConfigured: Boolean(process.env.YOUTUBE_API_KEY),
+    cachedTracks: metadataCache.size
   });
 });
 
-app.get("/api/debug", async (req, res) => {
-  const q = String(req.query.q || "M83 - Midnight City").trim();
-  const [sc, audius, ytdlp] = await Promise.allSettled([
-    resolveViaSoundCloud(q),
-    resolveViaAudius(q),
-    resolveViaYtDlp(q)
-  ]);
-
-  res.json({
-    query: q,
-    cookiesLoaded: fs.existsSync(COOKIES_PATH),
-    soundcloud:
-      sc.status === "fulfilled"
-        ? { ok: true }
-        : { ok: false, error: sc.reason?.message },
-    audius:
-      audius.status === "fulfilled"
-        ? { ok: true, streamUrl: audius.value }
-        : { ok: false, error: audius.reason?.message },
-    ytdlp:
-      ytdlp.status === "fulfilled"
-        ? { ok: true }
-        : { ok: false, error: ytdlp.reason?.message }
-  });
-});
-
-app.get("/api/prepare", async (req, res) => {
+// Unified official metadata endpoint for frontend playback
+app.get("/api/resolve", async (req, res) => {
   const q = String(req.query.q || "").trim();
-  if (!q) return res.status(400).json({ ok: false });
-  try {
-    await resolveBestStream(q);
-    res.json({ ok: true });
-  } catch {
-    res.status(404).json({ ok: false });
+  if (!q) return res.status(400).json({ error: "Missing query" });
+
+  const key = q.toLowerCase();
+  const cached = getCached(key);
+  if (cached) return res.json(cached);
+
+  const ytMatch = await resolveOfficialYouTubeVideoId(q);
+  if (ytMatch) {
+    const payload = {
+      type: "youtube_embed",
+      videoId: ytMatch.videoId,
+      title: ytMatch.title,
+      channel: ytMatch.channel
+    };
+    setCached(key, payload);
+    return res.json(payload);
   }
+
+  const audiusUrl = await resolveAudiusStream(q);
+  if (audiusUrl) {
+    const payload = {
+      type: "direct_audio",
+      audioUrl: audiusUrl
+    };
+    setCached(key, payload);
+    return res.json(payload);
+  }
+
+  res.status(404).json({ error: "No verified original track found" });
 });
 
-app.get("/api/stream", async (req, res) => {
-  const q = String(req.query.q || "").trim();
-  if (!q) return res.status(400).send("Missing query");
-
-  try {
-    const { url, source } = await resolveBestStream(q);
-    console.log(`[STREAM OK] "${q}" -> ${source}`);
-    res.redirect(302, url);
-  } catch (aggErr) {
-    const reasons = (aggErr.errors || []).map(e => e.message).join(" ; ");
-    console.error(`[STREAM FAIL] "${q}" -> ${reasons || aggErr.message}`);
-    res.status(404).send(reasons || "No verified full-length original track found");
-  }
-});
-
+// Official iTunes catalog metadata search (filters out clips < 60s)
 app.get("/api/search", async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.json({ tracks: [] });
@@ -398,16 +238,14 @@ app.get("/api/search", async (req, res) => {
     );
     const data = await r.json();
     const tracks = (data.results || [])
-      .filter(item => (item.trackTimeMillis || 0) >= MIN_DURATION_SEC * 1000)
-      .map(item => ({
+      .filter((item) => (item.trackTimeMillis || 0) >= MIN_DURATION_SEC * 1000)
+      .map((item) => ({
         title: item.trackName,
         artist: item.artistName,
         album: item.collectionName || "",
         duration: Math.round((item.trackTimeMillis || 180000) / 1000),
         cover: (item.artworkUrl100 || "").replace("100x100", "300x300"),
-        audioUrl: `/api/stream?q=${encodeURIComponent(
-          `${item.artistName} - ${item.trackName}`
-        )}`
+        query: `${item.artistName} - ${item.trackName}`
       }));
     res.json({ tracks });
   } catch {
@@ -416,5 +254,5 @@ app.get("/api/search", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-  console.log(`Aetheris backend running on port ${PORT}`);
+  console.log(`Aetheris official metadata server running on port ${PORT}`);
 });
