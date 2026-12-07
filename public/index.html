@@ -756,7 +756,7 @@
     </div>
   </footer>
 
-  <audio id="audio-player" crossorigin="anonymous" preload="none"></audio>
+  <audio id="audio-player" preload="none"></audio>
 
   <script>
     const IS_HTTP = window.location.protocol.startsWith("http");
@@ -803,8 +803,8 @@
     let candidateCursor = 0;
     let fallbackAudioUrl = "";
     let embedHostFrame = null;
+    let embedHostBooted = false;
     let resolveWatchdog = null;
-    let fileTimerInterval = null;
     let ytCurrentTime = 0;
     let ytDuration = 0;
 
@@ -869,8 +869,9 @@
       return `${m}:${s < 10 ? "0" : ""}${s}`;
     }
 
+    // Always route YouTube embed through the HTTPS /embed-host proxy (eliminates Error 153 on file://)
     function ensureEmbedHost() {
-      if (!IS_HTTP || embedHostFrame) return;
+      if (embedHostFrame) return;
       const frame = document.createElement("iframe");
       frame.style.cssText = "width:220px;height:200px;border:0;";
       frame.allow = "autoplay; encrypted-media; picture-in-picture";
@@ -881,7 +882,6 @@
     }
 
     function sendEmbedCommand(payload) {
-      if (!IS_HTTP) return;
       ensureEmbedHost();
       if (embedHostFrame && embedHostFrame.contentWindow) {
         embedHostFrame.contentWindow.postMessage(
@@ -891,22 +891,28 @@
       }
     }
 
-    function mountDirectFileIframe(videoId, startSec = 0) {
-      hiddenHost.innerHTML = "";
-      const directFrame = document.createElement("iframe");
-      directFrame.style.cssText = "width:220px;height:200px;border:0;";
-      directFrame.allow = "autoplay; encrypted-media";
-      const startParam = startSec > 0 ? `&start=${Math.floor(startSec)}` : "";
-      directFrame.src = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=1&playsinline=1&rel=0${startParam}`;
-      hiddenHost.appendChild(directFrame);
-      embedHostFrame = directFrame;
+    async function playDirectAudioFallback(url, mySession) {
+      if (!url || mySession !== activeSessionId) return false;
+      try {
+        activeMode = "audio";
+        audioEl.src = url;
+        audioEl.volume = isMuted ? 0 : volumeLevel / 100;
+        await audioEl.play();
+        clearTimeout(resolveWatchdog);
+        setPlayingState(true);
+        statusPill.textContent = "Playing Direct Audio";
+        statusPill.className = "status-pill connected";
+        return true;
+      } catch {
+        return false;
+      }
     }
 
     async function tryNextCandidateOrSkip(mySession) {
       if (mySession !== activeSessionId) return;
       candidateCursor += 1;
 
-      if (candidateCursor < currentCandidates.length) {
+      if (embedHostBooted && candidateCursor < currentCandidates.length) {
         const nextVid = currentCandidates[candidateCursor];
         activeVideoId = nextVid;
         clearTimeout(resolveWatchdog);
@@ -914,32 +920,17 @@
           if (mySession === activeSessionId && !isPlaying) {
             tryNextCandidateOrSkip(mySession);
           }
-        }, 5500);
+        }, 5000);
 
-        if (!IS_HTTP) {
-          mountDirectFileIframe(nextVid, 0);
-          setPlayingState(true);
-        } else {
-          sendEmbedCommand({ cmd: "load", videoId: nextVid, sid: mySession });
-        }
+        sendEmbedCommand({ cmd: "load", videoId: nextVid, sid: mySession });
         return;
       }
 
       if (fallbackAudioUrl) {
-        try {
-          activeMode = "audio";
-          initWebAudioAnalyser();
-          if (audioCtx && audioCtx.state === "suspended") await audioCtx.resume();
-          audioEl.src = fallbackAudioUrl;
-          audioEl.volume = isMuted ? 0 : volumeLevel / 100;
-          fallbackAudioUrl = "";
-          await audioEl.play();
-          clearTimeout(resolveWatchdog);
-          setPlayingState(true);
-          return;
-        } catch {
-          // fall through to skip
-        }
+        const url = fallbackAudioUrl;
+        fallbackAudioUrl = "";
+        const ok = await playDirectAudioFallback(url, mySession);
+        if (ok) return;
       }
 
       clearTimeout(resolveWatchdog);
@@ -947,10 +938,10 @@
     }
 
     window.addEventListener("message", (event) => {
-      if (!IS_HTTP) return;
       const msg = event.data;
       if (!msg || msg.source !== "aetheris-embed") return;
       if (msg.event === "host_ready") {
+        embedHostBooted = true;
         sendEmbedCommand({ cmd: "volume", volume: isMuted ? 0 : volumeLevel });
         return;
       }
@@ -959,8 +950,11 @@
 
       if (msg.event === "state") {
         if (msg.state === 1) {
+          // Confirmed real audio playback started
           clearTimeout(resolveWatchdog);
           setPlayingState(true);
+          statusPill.textContent = "Playing";
+          statusPill.className = "status-pill connected";
         } else if (msg.state === 2) {
           setPlayingState(false);
         } else if (msg.state === 0) {
@@ -975,6 +969,7 @@
           timeTotalEl.textContent = formatTime(ytDuration);
         }
       } else if (msg.event === "error") {
+        statusPill.textContent = `Switching source (${msg.code})...`;
         tryNextCandidateOrSkip(activeSessionId);
       }
     });
@@ -982,9 +977,6 @@
     // --- Smooth Continuous Studio Ribbon Waveform ---
     const waveCanvas = document.getElementById("bar-wave-canvas");
     const waveCtx = waveCanvas.getContext("2d");
-    let audioCtx = null;
-    let analyser = null;
-    let freqData = null;
     let trackSeed = 1;
     let smoothEnergy = 0.08;
 
@@ -997,22 +989,6 @@
       return (h >>> 0) / 4294967295;
     }
 
-    function initWebAudioAnalyser() {
-      if (audioCtx) return;
-      try {
-        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-        audioCtx = new AudioContextClass();
-        const source = audioCtx.createMediaElementSource(audioEl);
-        analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 128;
-        source.connect(analyser);
-        analyser.connect(audioCtx.destination);
-        freqData = new Uint8Array(analyser.frequencyBinCount);
-      } catch {
-        analyser = null;
-      }
-    }
-
     function renderBarRibbonWave(ts) {
       requestAnimationFrame(renderBarRibbonWave);
       const w = waveCanvas.width;
@@ -1020,16 +996,16 @@
       const midY = h / 2;
       waveCtx.clearRect(0, 0, w, h);
 
-      let targetEnergy = isPlaying ? 0.72 : 0.06;
-      if (activeMode === "audio" && analyser && isPlaying) {
-        analyser.getByteFrequencyData(freqData);
-        const avg = freqData.reduce((a, b) => a + b, 0) / (freqData.length * 255);
-        if (avg > 0) targetEnergy = Math.max(0.2, avg * 2.2);
-      }
+      const targetEnergy = isPlaying ? 0.72 : 0.06;
       smoothEnergy += (targetEnergy - smoothEnergy) * 0.1;
 
       const t = ts * 0.004;
-      const pos = activeMode === "youtube" && ytCurrentTime > 0 ? ytCurrentTime * 2.4 : t;
+      const pos =
+        activeMode === "youtube" && ytCurrentTime > 0
+          ? ytCurrentTime * 2.4
+          : activeMode === "audio" && audioEl.currentTime > 0
+          ? audioEl.currentTime * 2.4
+          : t;
 
       const layers = [
         { amp: 8.5, freq: 0.014, speed: 1.0, color: "rgba(208, 140, 255, 0.85)", width: 2.2 },
@@ -1060,7 +1036,7 @@
         const res = await fetch(`${API_BASE}/api/health`);
         const data = await res.json();
         if (data.ok && data.youtubeApiConfigured) {
-          statusPill.textContent = IS_HTTP ? "Studio Connected" : "Local Studio Ready";
+          statusPill.textContent = "Studio Connected";
           statusPill.className = "status-pill connected";
         } else if (data.ok) {
           statusPill.textContent = "Render Connected";
@@ -1330,40 +1306,16 @@
 
     function stopCurrentAudioOnly() {
       clearTimeout(resolveWatchdog);
-      clearInterval(fileTimerInterval);
       activeSessionId = `sid_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       activeVideoId = "";
       currentCandidates = [];
       candidateCursor = 0;
       fallbackAudioUrl = "";
-      if (IS_HTTP) {
-        sendEmbedCommand({ cmd: "stop" });
-      } else {
-        hiddenHost.innerHTML = "";
-        embedHostFrame = null;
-      }
+      setPlayingState(false);
+      sendEmbedCommand({ cmd: "stop" });
       audioEl.pause();
       audioEl.removeAttribute("src");
       audioEl.load();
-    }
-
-    function startFileProgressTracker(durationSec, mySession) {
-      clearInterval(fileTimerInterval);
-      ytDuration = durationSec || 180;
-      ytCurrentTime = 0;
-      fileTimerInterval = setInterval(() => {
-        if (mySession !== activeSessionId || !isPlaying || activeMode !== "youtube") return;
-        ytCurrentTime += 0.5;
-        if (ytDuration > 0) {
-          seekBar.value = Math.min(100, Math.round((ytCurrentTime / ytDuration) * 100));
-          timeCurrentEl.textContent = formatTime(ytCurrentTime);
-          timeTotalEl.textContent = formatTime(ytDuration);
-          if (ytCurrentTime >= ytDuration + 1.5) {
-            clearInterval(fileTimerInterval);
-            handleTrackEnded();
-          }
-        }
-      }, 500);
     }
 
     async function playAtIndex(idx) {
@@ -1385,6 +1337,7 @@
       document.getElementById("np-title").textContent = track.title;
       document.getElementById("np-artist").textContent = track.artist;
       npArtBox.innerHTML = renderArtHTML(track.cover);
+      statusPill.textContent = "Loading Track...";
       renderTracks();
 
       resolveWatchdog = setTimeout(() => {
@@ -1422,27 +1375,20 @@
         candidateCursor = 0;
         fallbackAudioUrl = resolved.audioUrl || "";
 
-        if (currentCandidates.length > 0) {
+        // If HTTPS embed host is reachable, use it; otherwise fall back directly to <audio>
+        if (currentCandidates.length > 0 && embedHostBooted) {
           activeMode = "youtube";
           activeVideoId = currentCandidates[0];
-          if (!IS_HTTP) {
-            mountDirectFileIframe(activeVideoId, 0);
-            clearTimeout(resolveWatchdog);
-            setPlayingState(true);
-            startFileProgressTracker(track.duration || 180, mySession);
-          } else {
-            sendEmbedCommand({ cmd: "load", videoId: activeVideoId, sid: mySession });
-          }
+          sendEmbedCommand({ cmd: "load", videoId: activeVideoId, sid: mySession });
         } else if (fallbackAudioUrl) {
-          activeMode = "audio";
-          initWebAudioAnalyser();
-          if (audioCtx && audioCtx.state === "suspended") await audioCtx.resume();
-          audioEl.src = fallbackAudioUrl;
-          audioEl.volume = isMuted ? 0 : volumeLevel / 100;
+          const url = fallbackAudioUrl;
           fallbackAudioUrl = "";
-          await audioEl.play();
-          clearTimeout(resolveWatchdog);
-          setPlayingState(true);
+          const ok = await playDirectAudioFallback(url, mySession);
+          if (!ok) playNextTrack();
+        } else if (currentCandidates.length > 0) {
+          activeMode = "youtube";
+          activeVideoId = currentCandidates[0];
+          sendEmbedCommand({ cmd: "load", videoId: activeVideoId, sid: mySession });
         } else {
           clearTimeout(resolveWatchdog);
           playNextTrack();
@@ -1477,7 +1423,6 @@
         playAtIndex(0);
       } else {
         stopCurrentAudioOnly();
-        setPlayingState(false);
       }
     }
 
@@ -1494,23 +1439,12 @@
     btnPlay.addEventListener("click", () => {
       triggerPulse(btnPlay);
       if (activeMode === "youtube" && activeSessionId) {
-        if (!IS_HTTP) {
-          if (isPlaying) {
-            hiddenHost.innerHTML = "";
-            embedHostFrame = null;
-            setPlayingState(false);
-          } else if (activeVideoId) {
-            mountDirectFileIframe(activeVideoId, ytCurrentTime);
-            setPlayingState(true);
-          }
+        if (isPlaying) {
+          sendEmbedCommand({ cmd: "pause" });
+          setPlayingState(false);
         } else {
-          if (isPlaying) {
-            sendEmbedCommand({ cmd: "pause" });
-            setPlayingState(false);
-          } else {
-            sendEmbedCommand({ cmd: "play" });
-            setPlayingState(true);
-          }
+          sendEmbedCommand({ cmd: "play" });
+          setPlayingState(true);
         }
       } else if (activeMode === "audio") {
         if (audioEl.paused) {
@@ -1581,7 +1515,6 @@
 
     document.getElementById("btn-clear-queue").addEventListener("click", () => {
       stopCurrentAudioOnly();
-      setPlayingState(false);
       queue = [];
       currentIndex = -1;
       activeTrackQuery = "";
@@ -1589,37 +1522,44 @@
       if (currentTab === "queue") renderTracks();
     });
 
-    // Snap uploaded CSV / pasted tracks to identical songs in the main search catalog before saving
+    // Uncapped chunked catalog matcher (processes playlists of any size in batches of 50)
     async function matchAndCommitImportedTracks(rawTracks, label) {
       if (!rawTracks.length) {
         importStatus.textContent = "No valid tracks found to import.";
         return;
       }
 
-      importStatus.textContent = `Matching ${rawTracks.length} songs against main catalog...`;
-      let finalTracks = rawTracks;
+      const finalTracks = [];
+      const CHUNK_SIZE = 50;
 
-      try {
-        const res = await fetch(`${API_BASE}/api/match-tracks`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tracks: rawTracks })
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.tracks) && data.tracks.length) {
-            finalTracks = data.tracks;
+      for (let i = 0; i < rawTracks.length; i += CHUNK_SIZE) {
+        const chunk = rawTracks.slice(i, i + CHUNK_SIZE);
+        importStatus.textContent = `Matching songs ${i + 1}–${Math.min(i + CHUNK_SIZE, rawTracks.length)} of ${rawTracks.length} against main catalog...`;
+
+        try {
+          const res = await fetch(`${API_BASE}/api/match-tracks`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tracks: chunk })
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data.tracks) && data.tracks.length) {
+              finalTracks.push(...data.tracks);
+              continue;
+            }
           }
+        } catch {
+          // fallback to chunk on network hiccup
         }
-      } catch {
-        // Keep rawTracks if network hiccups
+        finalTracks.push(...chunk);
       }
 
       createPlaylist(label.replace(/\.csv$/i, ""), finalTracks);
       queue = finalTracks.map((t) => ({ ...t }));
       saveState();
 
-      importStatus.textContent = `Matched & imported ${finalTracks.length} official songs into "${label}"!`;
+      importStatus.textContent = `Matched & imported all ${finalTracks.length} official songs into "${label}"!`;
       switchTab("queue");
       playAtIndex(0);
     }
@@ -1754,14 +1694,7 @@
     seekBar.addEventListener("input", () => {
       const pct = Number(seekBar.value) / 100;
       if (activeMode === "youtube" && ytDuration > 0) {
-        const targetSec = ytDuration * pct;
-        ytCurrentTime = targetSec;
-        timeCurrentEl.textContent = formatTime(ytCurrentTime);
-        if (!IS_HTTP && activeVideoId && isPlaying) {
-          mountDirectFileIframe(activeVideoId, targetSec);
-        } else {
-          sendEmbedCommand({ cmd: "seek", seconds: targetSec });
-        }
+        sendEmbedCommand({ cmd: "seek", seconds: ytDuration * pct });
       } else if (activeMode === "audio" && audioEl.duration) {
         audioEl.currentTime = audioEl.duration * pct;
       }
