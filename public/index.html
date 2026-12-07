@@ -759,8 +759,9 @@
   <audio id="audio-player" preload="none"></audio>
 
   <script>
+    const RENDER_URL = "https://lil-music.onrender.com";
     const IS_HTTP = window.location.protocol.startsWith("http");
-    const API_BASE = IS_HTTP ? window.location.origin : "https://lil-music.onrender.com";
+    const API_BASE = IS_HTTP ? window.location.origin : RENDER_URL;
 
     const STORAGE_KEY_PLAYLISTS = "aetheris_playlists_v2";
     const STORAGE_KEY_LEGACY_LIB = "aetheris_library_v1";
@@ -870,24 +871,39 @@
       return `${m}:${s < 10 ? "0" : ""}${s}`;
     }
 
-    function ensureEmbedHost() {
+    // Only mount HTTPS /embed-host after verifying the endpoint exists (never loads a file:// frame)
+    async function initEmbedHostSafely() {
       if (embedHostFrame) return;
-      const frame = document.createElement("iframe");
-      frame.style.cssText = "width:220px;height:200px;border:0;";
-      frame.allow = "autoplay; encrypted-media; picture-in-picture";
-      frame.referrerPolicy = "strict-origin-when-cross-origin";
-      frame.src = `${API_BASE}/embed-host`;
-      hiddenHost.appendChild(frame);
-      embedHostFrame = frame;
+      const targetUrl = `${API_BASE}/embed-host`;
+      if (!targetUrl.startsWith("https://") && !targetUrl.startsWith("http://")) return;
+
+      try {
+        const probe = await fetch(targetUrl, { method: "GET" });
+        if (!probe.ok) return;
+        const html = await probe.text();
+        if (!html.includes("aetheris-embed")) return;
+
+        const frame = document.createElement("iframe");
+        frame.style.cssText = "width:220px;height:200px;border:0;";
+        frame.allow = "autoplay; encrypted-media; picture-in-picture";
+        frame.referrerPolicy = "strict-origin-when-cross-origin";
+        frame.src = targetUrl;
+        hiddenHost.appendChild(frame);
+        embedHostFrame = frame;
+      } catch {
+        // Embed host unreachable; player will use direct <audio> streams cleanly without frame errors
+      }
     }
 
     function sendEmbedCommand(payload) {
-      ensureEmbedHost();
-      if (embedHostFrame && embedHostFrame.contentWindow) {
+      if (!embedHostFrame || !embedHostFrame.contentWindow) return;
+      try {
         embedHostFrame.contentWindow.postMessage(
           { target: "aetheris-embed", ...payload },
-          "*"
+          RENDER_URL
         );
+      } catch {
+        // Ignore if frame not ready
       }
     }
 
@@ -900,10 +916,9 @@
       }, timeoutMs);
     }
 
-    async function playDirectAudioFallback(url, mySession) {
+    async function playDirectAudioStream(url, mySession) {
       if (!url || mySession !== activeSessionId) return false;
       try {
-        // Silence YouTube embed so it can never wake up late and play over direct audio
         sendEmbedCommand({ cmd: "stop" });
         activeVideoId = "";
         activeMode = "audio";
@@ -941,7 +956,7 @@
       if (fallbackAudioUrl) {
         const url = fallbackAudioUrl;
         fallbackAudioUrl = "";
-        const ok = await playDirectAudioFallback(url, mySession);
+        const ok = await playDirectAudioStream(url, mySession);
         if (ok) return;
       }
 
@@ -958,30 +973,25 @@
         return;
       }
 
-      // Strictly drop stale messages from previous tracks or non-YouTube mode
       if (!activeSessionId || msg.sid !== activeSessionId) return;
       if (activeMode !== "youtube") return;
 
       if (msg.event === "state") {
         if (msg.state === 1) {
-          // PLAYING
           hasConfirmedAudioStart = true;
           clearTimeout(resolveWatchdog);
           setPlayingState(true);
           statusPill.textContent = "Playing";
           statusPill.className = "status-pill connected";
         } else if (msg.state === 3) {
-          // BUFFERING: give it time to finish buffering without swapping songs
           if (!hasConfirmedAudioStart) {
             armWatchdog(activeSessionId, 7500);
           }
         } else if (msg.state === 2) {
-          // PAUSED
           if (hasConfirmedAudioStart) {
             setPlayingState(false);
           }
         } else if (msg.state === 0) {
-          // ENDED: only advance if this video actually played (prevents old video's end event from skipping new song)
           if (hasConfirmedAudioStart) {
             handleTrackEnded();
           }
@@ -1002,7 +1012,6 @@
       }
     });
 
-    // --- Smooth Continuous Studio Ribbon Waveform ---
     const waveCanvas = document.getElementById("bar-wave-canvas");
     const waveCtx = waveCanvas.getContext("2d");
     let trackSeed = 1;
@@ -1370,7 +1379,7 @@
       statusPill.textContent = "Loading Track...";
       renderTracks();
 
-      armWatchdog(mySession, 7000);
+      armWatchdog(mySession, 7500);
 
       try {
         const res = await fetch(
@@ -1401,7 +1410,8 @@
         candidateCursor = 0;
         fallbackAudioUrl = resolved.audioUrl || "";
 
-        if (currentCandidates.length > 0 && embedHostBooted) {
+        // If the HTTPS /embed-host proxy booted, use YouTube; otherwise play direct <audio> stream immediately
+        if (embedHostBooted && currentCandidates.length > 0) {
           activeMode = "youtube";
           activeVideoId = currentCandidates[0];
           armWatchdog(mySession, 6500);
@@ -1409,15 +1419,11 @@
         } else if (fallbackAudioUrl) {
           const url = fallbackAudioUrl;
           fallbackAudioUrl = "";
-          const ok = await playDirectAudioFallback(url, mySession);
+          const ok = await playDirectAudioStream(url, mySession);
           if (!ok) playNextTrack();
-        } else if (currentCandidates.length > 0) {
-          activeMode = "youtube";
-          activeVideoId = currentCandidates[0];
-          armWatchdog(mySession, 6500);
-          sendEmbedCommand({ cmd: "load", videoId: activeVideoId, sid: mySession });
         } else {
           clearTimeout(resolveWatchdog);
+          statusPill.textContent = "Deploy server.js for YT";
           playNextTrack();
         }
       } catch {
@@ -1752,7 +1758,7 @@
       tab.addEventListener("click", () => switchTab(tab.dataset.tab));
     });
 
-    ensureEmbedHost();
+    initEmbedHostSafely();
     saveState();
     checkBackendHealth();
   </script>
