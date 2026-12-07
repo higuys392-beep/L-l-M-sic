@@ -553,7 +553,7 @@
       <input
         id="search-input"
         type="search"
-        placeholder="Search YouTube Music (e.g. Tame Impala - Dracula)..."
+        placeholder="Search artist or song (e.g. Tame Impala - Dracula)..."
         autocomplete="off"
       />
       <button type="submit" class="btn">Search</button>
@@ -579,7 +579,7 @@
     </section>
 
     <section id="import-panel" class="import-panel">
-      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import & Match to YouTube Music</div>
+      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import & Match to Catalog</div>
 
       <div class="import-group">
         <label>1. Paste Public Spotify Link (Playlist, Album, or Track)</label>
@@ -616,7 +616,7 @@
     </section>
 
     <section id="track-list" class="track-list">
-      <div class="empty-state">Search any official YouTube Music song above or open + Import.</div>
+      <div class="empty-state">Search any official studio song above or open + Import.</div>
     </section>
   </main>
 
@@ -864,12 +864,9 @@
       try {
         const res = await fetch(`${API_BASE}/api/health`);
         const data = await res.json();
-        if (data.ok && data.engine === "youtube-music") {
-          statusPill.textContent = "YT Music Connected";
+        if (data.ok) {
+          statusPill.textContent = "Studio Connected";
           statusPill.className = "status-pill connected";
-        } else if (data.ok) {
-          statusPill.textContent = "Update Render Server";
-          statusPill.className = "status-pill error";
         }
       } catch {
         statusPill.textContent = "Waking Server...";
@@ -1175,33 +1172,30 @@
       document.getElementById("np-artist").textContent = track.artist;
       npArtBox.innerHTML = renderArtHTML(track.cover);
       statusPill.textContent = "Loading Track...";
+      statusPill.className = "status-pill";
       renderTracks();
 
-      let streamUrl = track.videoId
-        ? `${API_BASE}/api/stream?id=${encodeURIComponent(track.videoId)}&q=${encodeURIComponent(track.query)}`
-        : "";
+      let streamUrl = "";
       let fallbackUrl = track.previewUrl || "";
 
-      if (!streamUrl) {
-        try {
-          const res = await fetch(
-            `${API_BASE}/api/resolve?id=${encodeURIComponent(track.videoId || "")}&q=${encodeURIComponent(track.query)}`
-          );
+      try {
+        const res = await fetch(
+          `${API_BASE}/api/resolve?id=${encodeURIComponent(track.videoId || "")}&q=${encodeURIComponent(track.query)}`
+        );
+        if (mySession !== activeSessionId) return;
+        if (res.ok) {
+          const resolved = await res.json();
           if (mySession !== activeSessionId) return;
-          if (res.ok) {
-            const resolved = await res.json();
-            if (mySession !== activeSessionId) return;
-            streamUrl = resolved.audioUrl || "";
-            if (resolved.videoId) track.videoId = resolved.videoId;
-            if (!track.cover && resolved.cover) {
-              track.cover = sanitizeCoverUrl(resolved.cover);
-              npArtBox.innerHTML = renderArtHTML(track.cover);
-            }
-            saveState();
-            renderTracks();
+          streamUrl = resolved.audioUrl || "";
+          if (resolved.fallbackUrl) fallbackUrl = resolved.fallbackUrl;
+          if (!track.cover && resolved.cover) {
+            track.cover = sanitizeCoverUrl(resolved.cover);
+            npArtBox.innerHTML = renderArtHTML(track.cover);
           }
-        } catch {}
-      }
+          saveState();
+          renderTracks();
+        }
+      } catch {}
 
       if (mySession !== activeSessionId) return;
 
@@ -1210,7 +1204,7 @@
 
       if (mySession === activeSessionId) {
         statusPill.textContent = "Track Unavailable";
-        playNextTrack();
+        statusPill.className = "status-pill error";
       }
     }
 
@@ -1489,7 +1483,7 @@
       if (!q) return;
 
       switchTab("search");
-      trackListEl.innerHTML = `<div class="empty-state">Searching YouTube Music...</div>`;
+      trackListEl.innerHTML = `<div class="empty-state">Searching catalog...</div>`;
 
       try {
         const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(q)}`);
