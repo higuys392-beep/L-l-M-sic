@@ -4,518 +4,84 @@ const path = require("path");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const YOUTUBE_API_KEY = process.env.YOUTUBE_API_KEY || "";
 
-app.use(cors({ origin: "*" }));
-app.use(express.json({ limit: "25mb" }));
+app.use(cors());
+app.use(express.json({ limit: "5mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-const metadataCache = new Map();
-const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-const MIN_DURATION_SEC = 45;
+const AUDIUS_DISCOVERY_FALLBACKS = [
+  "https://discoveryprovider.audius.co",
+  "https://discoveryprovider2.audius.co",
+  "https://discoveryprovider3.audius.co"
+];
 
-let spotifyToken = null;
-let spotifyTokenExpiresAt = 0;
+let cachedAudiusHost = null;
+let audiusHostExpires = 0;
 
-function getCached(key) {
-  const entry = metadataCache.get(key);
-  if (!entry) return null;
-  if (Date.now() - entry.ts > CACHE_TTL_MS) {
-    metadataCache.delete(key);
-    return null;
+async function getAudiusHost() {
+  if (cachedAudiusHost && Date.now() < audiusHostExpires) {
+    return cachedAudiusHost;
   }
-  return entry.data;
-}
-
-function setCached(key, data) {
-  if (metadataCache.size > 5000) {
-    metadataCache.delete(metadataCache.keys().next().value);
+  try {
+    const res = await fetch("https://api.audius.co", {
+      signal: AbortSignal.timeout(4000)
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (Array.isArray(json.data) && json.data.length > 0) {
+        cachedAudiusHost = json.data[0];
+        audiusHostExpires = Date.now() + 10 * 60 * 1000;
+        return cachedAudiusHost;
+      }
+    }
+  } catch {
+    // Use fallback host
   }
-  metadataCache.set(key, { data, ts: Date.now() });
+  return AUDIUS_DISCOVERY_FALLBACKS[0];
 }
 
-function fetchWithTimeout(url, options = {}, timeoutMs = 6500) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  return fetch(url, { ...options, signal: controller.signal }).finally(() =>
-    clearTimeout(timer)
-  );
-}
-
-function parseQueryParts(query) {
-  const parts = query.split(/\s+-\s+/);
-  if (parts.length >= 2) {
-    const rawArtist = parts[0].trim();
-    const primaryArtist = rawArtist.split(/,|&|\bfeat\.?\b|\bft\.?\b/i)[0].trim();
-    return {
-      expectedArtist: primaryArtist || rawArtist,
-      expectedTitle: parts.slice(1).join(" - ").trim()
-    };
-  }
-  return { expectedArtist: "", expectedTitle: query.trim() };
-}
-
-function normalizeText(str) {
-  return String(str || "")
-    .toLowerCase()
-    .replace(/\(.*?\)|\[.*?\]/g, " ")
-    .replace(/[^a-z0-9\s]/g, " ")
+function cleanQuery(q) {
+  return String(q || "")
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\[[^\]]*\]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
 
-async function matchCanonicalCatalogTrack(rawQuery, fallbackTrack = {}) {
-  const cleanSearch = normalizeText(rawQuery.replace(/\s+-\s+/g, " "));
-  if (!cleanSearch) return fallbackTrack;
-
-  try {
-    const r = await fetchWithTimeout(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(
-        cleanSearch
-      )}&media=music&limit=5`,
-      {},
-      5000
-    );
-    if (!r.ok) return fallbackTrack;
-    const data = await r.json();
-    const results = (data.results || []).filter(
-      (item) => (item.trackTimeMillis || 0) >= MIN_DURATION_SEC * 1000
-    );
-    if (!results.length) return fallbackTrack;
-
-    const { expectedArtist, expectedTitle } = parseQueryParts(rawQuery);
-    const normTitle = normalizeText(expectedTitle);
-    const normArtist = normalizeText(expectedArtist);
-
-    const wantRemix = /\b(remix|rmx|slowed|sped up|nightcore|cover)\b/i.test(rawQuery);
-    const scored = results
-      .map((item) => {
-        const tNorm = normalizeText(item.trackName);
-        const aNorm = normalizeText(item.artistName);
-        let score = 0;
-        if (normTitle && tNorm === normTitle) score += 50;
-        else if (normTitle && tNorm.includes(normTitle)) score += 30;
-        if (normArtist && aNorm.includes(normArtist)) score += 40;
-        if (!wantRemix && /\b(remix|rmx|nightcore|slowed|sped up|karaoke)\b/i.test(item.trackName)) {
-          score -= 60;
-        }
-        return { item, score };
-      })
-      .sort((a, b) => b.score - a.score);
-
-    const best = scored[0].item;
-    return {
-      title: best.trackName,
-      artist: best.artistName,
-      album: best.collectionName || fallbackTrack.album || "",
-      duration: Math.round((best.trackTimeMillis || 180000) / 1000),
-      cover: (best.artworkUrl100 || "").replace("100x100", "300x300") || fallbackTrack.cover || "",
-      query: `${best.artistName} - ${best.trackName}`
-    };
-  } catch {
-    return fallbackTrack;
-  }
+function normalizeArtwork(url) {
+  if (!url || typeof url !== "string") return "";
+  return url.replace("100x100bb", "500x500bb");
 }
 
-function isOriginalCandidate({ query, candidateTitle, candidateChannel }) {
-  const qLower = query.toLowerCase();
-  const combined = `${String(candidateTitle || "").toLowerCase()} ${String(
-    candidateChannel || ""
-  ).toLowerCase()}`;
-
-  const remixOrEditTerms = [
-    "remix", "rmx", "nightcore", "slowed", "sped up", "speed up",
-    "reverb", "karaoke", "8d", "bootleg", "mashup", "parody",
-    "flip", "rework", "pitched", "bass boosted", "reaction", "tutorial"
-  ];
-
-  for (const term of remixOrEditTerms) {
-    if (!qLower.includes(term) && combined.includes(term)) {
-      return false;
-    }
-  }
-
-  const { expectedTitle } = parseQueryParts(query);
-  const haystack = `${normalizeText(candidateChannel)} ${normalizeText(candidateTitle)}`;
-  const titleWords = normalizeText(expectedTitle)
-    .split(" ")
-    .filter((w) => w.length > 2);
-
-  if (titleWords.length > 0) {
-    const matched = titleWords.filter((w) => haystack.includes(w)).length;
-    if (matched === 0) return false;
-  }
-
-  return true;
-}
-
-function scoreCandidate(item, expectedArtist, expectedTitle) {
-  const title = String(item.snippet?.title || "").toLowerCase();
-  const ch = String(item.snippet?.channelTitle || "").toLowerCase();
-  const artist = normalizeText(expectedArtist);
-  const normTitle = normalizeText(expectedTitle);
-  let score = 0;
-
-  if (title.includes("official audio") || title.includes("lyrics") || title.includes("audio")) score += 45;
-  if (ch.includes("- topic")) score += 40;
-  if (artist && ch === artist) score += 35;
-  if (artist && (ch.includes(artist) || title.includes(artist))) score += 25;
-  if (normTitle && normalizeText(title).includes(normTitle)) score += 20;
-  if (ch.includes("vevo")) score += 15;
-  if (title.includes("live") || title.includes("instrumental") || title.includes("cover")) score -= 20;
-
-  return score;
-}
-
-async function queryYouTubeSearch(searchQuery, apiKey) {
-  const searchUrl =
-    `https://www.googleapis.com/youtube/v3/search` +
-    `?part=snippet` +
-    `&type=video` +
-    `&videoEmbeddable=true` +
-    `&maxResults=10` +
-    `&q=${encodeURIComponent(searchQuery)}` +
-    `&key=${encodeURIComponent(apiKey)}`;
-
-  const res = await fetchWithTimeout(searchUrl, {}, 6500);
-  if (!res.ok) return [];
-  const data = await res.json();
-  return data.items || [];
-}
-
-async function resolveOriginalYouTubeCandidates(query) {
-  const apiKey = process.env.YOUTUBE_API_KEY;
-  if (!apiKey) return [];
-
-  const { expectedArtist, expectedTitle } = parseQueryParts(query);
-  const primaryQuery = expectedArtist
-    ? `${expectedArtist} - ${expectedTitle} official audio`
-    : `${expectedTitle} official audio`;
-
-  let items = await queryYouTubeSearch(primaryQuery, apiKey);
-
-  if (items.length < 3) {
-    const plainQuery = expectedArtist ? `${expectedArtist} - ${expectedTitle}` : expectedTitle;
-    const extraItems = await queryYouTubeSearch(plainQuery, apiKey);
-    const seen = new Set(items.map((i) => i.id?.videoId));
-    for (const it of extraItems) {
-      if (it.id?.videoId && !seen.has(it.id.videoId)) {
-        items.push(it);
-        seen.add(it.id.videoId);
-      }
-    }
-  }
-
-  return items
-    .filter((item) =>
-      isOriginalCandidate({
-        query,
-        candidateTitle: item.snippet?.title,
-        candidateChannel: item.snippet?.channelTitle
-      })
-    )
-    .map((item) => ({
-      videoId: item.id?.videoId,
-      title: item.snippet?.title,
-      channel: item.snippet?.channelTitle,
-      thumbnail:
-        item.snippet?.thumbnails?.medium?.url ||
-        item.snippet?.thumbnails?.default?.url ||
-        "",
-      score: scoreCandidate(item, expectedArtist, expectedTitle)
-    }))
-    .filter((c) => c.videoId)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 5);
-}
-
-async function resolveAudiusStream(query) {
-  try {
-    const { expectedArtist, expectedTitle } = parseQueryParts(query);
-    const cleanQuery = expectedArtist
-      ? `${expectedArtist} ${expectedTitle}`
-      : expectedTitle;
-
-    const hostsRes = await fetchWithTimeout("https://api.audius.co", {}, 4500);
-    const hostsJson = await hostsRes.json();
-    const host = hostsJson.data?.[0] || "https://discoveryprovider.audius.co";
-
-    const res = await fetchWithTimeout(
-      `${host}/v1/tracks/search?query=${encodeURIComponent(cleanQuery)}&limit=10`,
-      {},
-      6000
-    );
-    if (!res.ok) return null;
-    const data = await res.json();
-
-    const track = (data.data || []).find(
-      (t) =>
-        Number(t.duration || 0) >= MIN_DURATION_SEC &&
-        isOriginalCandidate({
-          query,
-          candidateTitle: t.title,
-          candidateChannel: t.user?.name || t.user?.handle || ""
-        })
-    );
-
-    if (!track) return null;
-    return {
-      audioUrl: `${host}/v1/tracks/${track.id}/stream`,
-      cover: track.artwork?.["480x480"] || track.artwork?.["150x150"] || ""
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function getSpotifyAccessToken() {
-  const clientId = process.env.SPOTIFY_CLIENT_ID;
-  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
-  if (!clientId || !clientSecret) return null;
-
-  if (spotifyToken && Date.now() < spotifyTokenExpiresAt) {
-    return spotifyToken;
-  }
-
-  const creds = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
-  const res = await fetchWithTimeout(
-    "https://accounts.spotify.com/api/token",
-    {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${creds}`,
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: "grant_type=client_credentials"
-    },
-    6000
-  );
-
-  if (!res.ok) return null;
-  const data = await res.json();
-  spotifyToken = data.access_token;
-  spotifyTokenExpiresAt = Date.now() + (data.expires_in - 60) * 1000;
-  return spotifyToken;
-}
-
+// 1. Health Check
 app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
-    youtubeApiConfigured: Boolean(process.env.YOUTUBE_API_KEY),
-    spotifyApiConfigured: Boolean(
-      process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET
-    ),
-    cachedTracks: metadataCache.size
+    youtubeApiConfigured: Boolean(YOUTUBE_API_KEY),
+    timestamp: Date.now()
   });
 });
 
-// Uncapped catalog matcher for uploaded CSV / tracklists
-app.post("/api/match-tracks", async (req, res) => {
-  const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
-  if (!rawTracks.length) return res.json({ tracks: [] });
-
-  const matched = [];
-  const BATCH_SIZE = 10;
-  for (let i = 0; i < rawTracks.length; i += BATCH_SIZE) {
-    const slice = rawTracks.slice(i, i + BATCH_SIZE);
-    const results = await Promise.all(
-      slice.map((t) =>
-        matchCanonicalCatalogTrack(t.query || `${t.artist} - ${t.title}`, t)
-      )
-    );
-    matched.push(...results);
-  }
-
-  res.json({ tracks: matched });
-});
-
-app.get("/api/resolve", async (req, res) => {
-  const rawQ = String(req.query.q || "").trim();
-  if (!rawQ) return res.status(400).json({ error: "Missing query" });
-
-  const canonical = await matchCanonicalCatalogTrack(rawQ, { query: rawQ });
-  const q = canonical.query || rawQ;
-
-  const key = q.toLowerCase();
-  const cached = getCached(key);
-  if (cached) return res.json(cached);
-
-  const [ytCandidates, audiusMatch] = await Promise.all([
-    resolveOriginalYouTubeCandidates(q),
-    resolveAudiusStream(q)
-  ]);
-
-  if (ytCandidates.length > 0 || audiusMatch) {
-    const payload = {
-      type: ytCandidates.length > 0 ? "youtube_embed" : "direct_audio",
-      videoId: ytCandidates[0]?.videoId || "",
-      candidates: ytCandidates.map((c) => c.videoId),
-      audioUrl: audiusMatch?.audioUrl || "",
-      cover: canonical.cover || ytCandidates[0]?.thumbnail || audiusMatch?.cover || "",
-      matchedTitle: canonical.title || "",
-      matchedArtist: canonical.artist || ""
-    };
-    setCached(key, payload);
-    return res.json(payload);
-  }
-
-  res.status(404).json({ error: "No matching original track found" });
-});
-
-app.get("/api/search", async (req, res) => {
-  const q = String(req.query.q || "").trim();
-  if (!q) return res.json({ tracks: [] });
-  try {
-    const r = await fetchWithTimeout(
-      `https://itunes.apple.com/search?term=${encodeURIComponent(
-        q
-      )}&media=music&limit=20`,
-      {},
-      6000
-    );
-    const data = await r.json();
-    const tracks = (data.results || [])
-      .filter((item) => (item.trackTimeMillis || 0) >= MIN_DURATION_SEC * 1000)
-      .map((item) => ({
-        title: item.trackName,
-        artist: item.artistName,
-        album: item.collectionName || "",
-        duration: Math.round((item.trackTimeMillis || 180000) / 1000),
-        cover: (item.artworkUrl100 || "").replace("100x100", "300x300"),
-        query: `${item.artistName} - ${item.trackName}`
-      }));
-    res.json({ tracks });
-  } catch {
-    res.status(500).json({ tracks: [] });
-  }
-});
-
-app.post("/api/import-url", async (req, res) => {
-  const rawUrl = String(req.body?.url || "").trim();
-  if (!rawUrl) return res.status(400).json({ error: "Missing playlist or track URL" });
-
-  const spotifyMatch = rawUrl.match(
-    /open\.spotify\.com\/(?:intl-[a-z]+\/)?(playlist|album|track)\/([a-zA-Z0-9]+)/
-  );
-
-  if (!spotifyMatch) {
-    return res.status(400).json({
-      error: "Unsupported URL. Paste a public Spotify playlist, album, or track link."
-    });
-  }
-
-  const [, kind, id] = spotifyMatch;
-  const token = await getSpotifyAccessToken();
-  if (!token) {
-    return res.status(500).json({
-      error: "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET are not configured on Render."
-    });
-  }
-
-  try {
-    let items = [];
-    let playlistName = "Imported Spotify Playlist";
-
-    if (kind === "playlist") {
-      const metaRes = await fetchWithTimeout(
-        `https://api.spotify.com/v1/playlists/${id}?fields=name`,
-        { headers: { Authorization: `Bearer ${token}` } },
-        6000
-      );
-      if (metaRes.ok) {
-        const meta = await metaRes.json();
-        if (meta.name) playlistName = meta.name;
-      }
-
-      let nextUrl = `https://api.spotify.com/v1/playlists/${id}/tracks?limit=100`;
-      while (nextUrl && items.length < 2000) {
-        const pageRes = await fetchWithTimeout(
-          nextUrl,
-          { headers: { Authorization: `Bearer ${token}` } },
-          7000
-        );
-        if (!pageRes.ok) break;
-        const page = await pageRes.json();
-        for (const entry of page.items || []) {
-          if (entry.track && entry.track.name) items.push(entry.track);
-        }
-        nextUrl = page.next;
-      }
-    } else if (kind === "album") {
-      const albumRes = await fetchWithTimeout(
-        `https://api.spotify.com/v1/albums/${id}`,
-        { headers: { Authorization: `Bearer ${token}` } },
-        7000
-      );
-      if (albumRes.ok) {
-        const album = await albumRes.json();
-        playlistName = album.name || "Imported Album";
-        const cover = album.images?.[0]?.url || "";
-        items = (album.tracks?.items || []).map((t) => ({
-          ...t,
-          album: { name: album.name, images: [{ url: cover }] }
-        }));
-      }
-    } else if (kind === "track") {
-      const trRes = await fetchWithTimeout(
-        `https://api.spotify.com/v1/tracks/${id}`,
-        { headers: { Authorization: `Bearer ${token}` } },
-        7000
-      );
-      if (trRes.ok) {
-        const tr = await trRes.json();
-        playlistName = tr.name || "Imported Track";
-        items = [tr];
-      }
-    }
-
-    const rawTracks = items
-      .filter((t) => (t.duration_ms || 0) >= MIN_DURATION_SEC * 1000)
-      .map((t) => {
-        const primaryArtist = t.artists?.[0]?.name || "Unknown Artist";
-        const displayArtist =
-          (t.artists || []).map((a) => a.name).join(", ") || primaryArtist;
-        return {
-          title: t.name,
-          artist: displayArtist,
-          album: t.album?.name || "",
-          duration: Math.round((t.duration_ms || 180000) / 1000),
-          cover: t.album?.images?.[0]?.url || "",
-          query: `${primaryArtist} - ${t.name}`
-        };
-      });
-
-    if (!rawTracks.length) {
-      return res.status(404).json({
-        error: "No tracks found (make sure the Spotify playlist is set to Public)."
-      });
-    }
-
-    const tracks = [];
-    for (let i = 0; i < rawTracks.length; i += 10) {
-      const batch = rawTracks.slice(i, i + 10);
-      const matched = await Promise.all(
-        batch.map((t) => matchCanonicalCatalogTrack(t.query, t))
-      );
-      tracks.push(...matched);
-    }
-
-    res.json({ name: playlistName, tracks });
-  } catch (err) {
-    res.status(500).json({ error: err.message || "Failed to import Spotify playlist" });
-  }
-});
-
-// HTTPS Embed Proxy Host (sends valid HTTPS Referer to YouTube even when parent page is file://)
+// 2. HTTPS YouTube IFrame Embed Host (Prevents file:// origin Error 153 & tracks session IDs)
 app.get("/embed-host", (req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
-  res.setHeader("Access-Control-Allow-Origin", "*");
   res.send(`<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <title>aetheris-embed</title>
   <style>
-    html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+    html, body, #player {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+    }
   </style>
 </head>
 <body>
@@ -523,89 +89,128 @@ app.get("/embed-host", (req, res) => {
   <script src="https://www.youtube.com/iframe_api"></script>
   <script>
     let player = null;
-    let ready = false;
-    let activeSid = "";
-    let pendingLoad = null;
-    let desiredVol = 85;
+    let playerReady = false;
+    let currentSid = "";
+    let currentVid = "";
+    let progressTimer = null;
 
-    function notifyParent(payload) {
+    function postToParent(payload) {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ source: "aetheris-embed", sid: activeSid, ...payload }, "*");
+        window.parent.postMessage(
+          Object.assign({ source: "aetheris-embed", sid: currentSid, videoId: currentVid }, payload),
+          "*"
+        );
+      }
+    }
+
+    function startProgressLoop() {
+      stopProgressLoop();
+      progressTimer = setInterval(() => {
+        if (!player || !playerReady || !currentSid) return;
+        try {
+          const state = player.getPlayerState();
+          if (state === 1) {
+            postToParent({
+              event: "progress",
+              currentTime: player.getCurrentTime() || 0,
+              duration: player.getDuration() || 0
+            });
+          }
+        } catch (e) {}
+      }, 450);
+    }
+
+    function stopProgressLoop() {
+      if (progressTimer) {
+        clearInterval(progressTimer);
+        progressTimer = null;
       }
     }
 
     window.onYouTubeIframeAPIReady = function () {
       player = new YT.Player("player", {
-        width: "220",
-        height: "200",
-        videoId: "jfKfPfyJRdk",
-        host: "https://www.youtube-nocookie.com",
+        width: "100%",
+        height: "100%",
         playerVars: {
-          autoplay: 0,
+          autoplay: 1,
+          controls: 0,
+          disablekb: 1,
+          fs: 0,
+          iv_load_policy: 3,
+          modestbranding: 1,
           playsinline: 1,
           rel: 0,
-          modestbranding: 1,
-          enablejsapi: 1,
           origin: window.location.origin
         },
         events: {
-          onReady: (e) => {
-            ready = true;
-            e.target.setVolume(desiredVol);
-            if (pendingLoad) {
-              activeSid = pendingLoad.sid;
-              e.target.loadVideoById(pendingLoad.videoId, 0);
-              pendingLoad = null;
+          onReady: function () {
+            playerReady = true;
+            postToParent({ event: "host_ready" });
+          },
+          onStateChange: function (event) {
+            if (!currentSid) return;
+            postToParent({ event: "state", state: event.data });
+            if (event.data === 1) {
+              startProgressLoop();
+            } else if (event.data === 0 || event.data === 2) {
+              stopProgressLoop();
             }
-            notifyParent({ event: "host_ready" });
           },
-          onStateChange: (e) => {
-            if (!activeSid) return;
-            notifyParent({ event: "state", state: e.data });
-          },
-          onError: (e) => {
-            if (!activeSid) return;
-            notifyParent({ event: "error", code: e.data });
+          onError: function (event) {
+            if (!currentSid) return;
+            stopProgressLoop();
+            postToParent({ event: "error", code: event.data });
           }
         }
       });
     };
 
-    setInterval(() => {
-      if (ready && player && player.getDuration && activeSid) {
-        notifyParent({
-          event: "progress",
-          currentTime: player.getCurrentTime() || 0,
-          duration: player.getDuration() || 0
-        });
-      }
-    }, 350);
-
-    window.addEventListener("message", (e) => {
-      const msg = e.data;
+    window.addEventListener("message", function (event) {
+      const msg = event.data;
       if (!msg || msg.target !== "aetheris-embed") return;
 
       if (msg.cmd === "load") {
-        activeSid = msg.sid || "";
-        if (ready && player && typeof player.loadVideoById === "function") {
-          player.setVolume(desiredVol);
-          player.loadVideoById(msg.videoId, 0);
-        } else {
-          pendingLoad = { videoId: msg.videoId, sid: activeSid };
+        stopProgressLoop();
+        currentSid = msg.sid || "";
+        currentVid = msg.videoId || "";
+        if (player && playerReady && currentVid) {
+          try {
+            player.loadVideoById({ videoId: currentVid, startSeconds: 0 });
+            player.playVideo();
+          } catch (e) {}
         }
-        return;
-      }
-
-      if (!ready || !player) return;
-      if (msg.cmd === "play") player.playVideo();
-      else if (msg.cmd === "pause") player.pauseVideo();
-      else if (msg.cmd === "stop") {
-        activeSid = "";
-        player.stopVideo();
-      } else if (msg.cmd === "seek") player.seekTo(msg.seconds, true);
-      else if (msg.cmd === "volume") {
-        desiredVol = msg.volume;
-        player.setVolume(desiredVol);
+      } else if (msg.cmd === "stop") {
+        stopProgressLoop();
+        currentSid = "";
+        currentVid = "";
+        if (player && playerReady) {
+          try {
+            player.stopVideo();
+          } catch (e) {}
+        }
+      } else if (msg.cmd === "play") {
+        if (player && playerReady) {
+          try { player.playVideo(); } catch (e) {}
+        }
+      } else if (msg.cmd === "pause") {
+        if (player && playerReady) {
+          try { player.pauseVideo(); } catch (e) {}
+        }
+      } else if (msg.cmd === "seek") {
+        if (player && playerReady && typeof msg.seconds === "number") {
+          try { player.seekTo(msg.seconds, true); } catch (e) {}
+        }
+      } else if (msg.cmd === "volume") {
+        if (player && playerReady && typeof msg.volume === "number") {
+          try {
+            if (msg.volume <= 0) {
+              player.mute();
+            } else {
+              player.unMute();
+              player.setVolume(msg.volume);
+            }
+          } catch (e) {}
+        }
       }
     });
   </script>
@@ -613,6 +218,305 @@ app.get("/embed-host", (req, res) => {
 </html>`);
 });
 
+// 3. Search Catalog (iTunes + Audius)
+async function searchCatalogTracks(query, limit = 20) {
+  const q = String(query || "").trim();
+  if (!q) return [];
+
+  const results = [];
+  const seen = new Set();
+
+  // Primary metadata from iTunes Search API
+  try {
+    const itunesUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(
+      q
+    )}&media=music&entity=song&limit=${limit}`;
+    const res = await fetch(itunesUrl, { signal: AbortSignal.timeout(5000) });
+    if (res.ok) {
+      const data = await res.json();
+      for (const item of data.results || []) {
+        const title = item.trackName || "";
+        const artist = item.artistName || "";
+        if (!title || !artist) continue;
+        const key = `${artist.toLowerCase()}::${title.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        results.push({
+          title,
+          artist,
+          album: item.collectionName || "",
+          duration: item.trackTimeMillis ? Math.round(item.trackTimeMillis / 1000) : 180,
+          cover: normalizeArtwork(item.artworkUrl100),
+          previewUrl: item.previewUrl || "",
+          query: `${artist} - ${title}`
+        });
+      }
+    }
+  } catch {
+    // Fall through to Audius
+  }
+
+  // Supplement from Audius if needed
+  if (results.length < 5) {
+    try {
+      const host = await getAudiusHost();
+      const audiusUrl = `${host}/v1/tracks/search?query=${encodeURIComponent(
+        q
+      )}&app_name=AETHERIS`;
+      const res = await fetch(audiusUrl, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const data = await res.json();
+        for (const t of (data.data || []).slice(0, limit)) {
+          const title = t.title || "";
+          const artist = t.user?.name || "";
+          if (!title || !artist) continue;
+          const key = `${artist.toLowerCase()}::${title.toLowerCase()}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          results.push({
+            title,
+            artist,
+            album: "",
+            duration: t.duration || 180,
+            cover: t.artwork?.["480x480"] || t.artwork?.["150x150"] || "",
+            previewUrl: `${host}/v1/tracks/${t.id}/stream?app_name=AETHERIS`,
+            query: `${artist} - ${title}`
+          });
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  return results;
+}
+
+app.get("/api/search", async (req, res) => {
+  const q = String(req.query.q || "").trim();
+  if (!q) return res.json({ tracks: [] });
+  const tracks = await searchCatalogTracks(q, 24);
+  res.json({ tracks });
+});
+
+// 4. Resolve Streamable YouTube IDs + Direct Audio URLs
+async function fetchYouTubeCandidates(query) {
+  const candidates = [];
+  const seen = new Set();
+
+  // A. Official YouTube Data API v3 (if key is set on Render)
+  if (YOUTUBE_API_KEY) {
+    try {
+      const ytUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoEmbeddable=true&videoCategoryId=10&maxResults=5&q=${encodeURIComponent(
+        `${query} official audio`
+      )}&key=${encodeURIComponent(YOUTUBE_API_KEY)}`;
+      const res = await fetch(ytUrl, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const data = await res.json();
+        for (const item of data.items || []) {
+          const vid = item.id?.videoId;
+          if (vid && !seen.has(vid)) {
+            seen.add(vid);
+            candidates.push(vid);
+          }
+        }
+      }
+    } catch {
+      // Fall through to HTML fallback
+    }
+  }
+
+  // B. Lightweight YouTube Search Results Scrape (no API key needed)
+  if (candidates.length === 0) {
+    try {
+      const searchPage = await fetch(
+        `https://www.youtube.com/results?search_query=${encodeURIComponent(
+          `${query} official audio`
+        )}`,
+        {
+          headers: {
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9"
+          },
+          signal: AbortSignal.timeout(5500)
+        }
+      );
+      if (searchPage.ok) {
+        const html = await searchPage.text();
+        const matches = html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g);
+        for (const m of matches) {
+          const vid = m[1];
+          if (!seen.has(vid)) {
+            seen.add(vid);
+            candidates.push(vid);
+            if (candidates.length >= 5) break;
+          }
+        }
+      }
+    } catch {
+      // Ignore
+    }
+  }
+
+  return candidates;
+}
+
+async function fetchDirectAudioUrl(query) {
+  // 1. Try Audius full-track stream
+  try {
+    const host = await getAudiusHost();
+    const res = await fetch(
+      `${host}/v1/tracks/search?query=${encodeURIComponent(query)}&app_name=AETHERIS`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const first = data.data?.[0];
+      if (first?.id) {
+        return {
+          audioUrl: `${host}/v1/tracks/${first.id}/stream?app_name=AETHERIS`,
+          cover: first.artwork?.["480x480"] || ""
+        };
+      }
+    }
+  } catch {
+    // Fall through to iTunes preview
+  }
+
+  // 2. Fallback to iTunes 30s AAC preview
+  try {
+    const res = await fetch(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(
+        query
+      )}&media=music&entity=song&limit=1`,
+      { signal: AbortSignal.timeout(4500) }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const hit = data.results?.[0];
+      if (hit?.previewUrl) {
+        return {
+          audioUrl: hit.previewUrl,
+          cover: normalizeArtwork(hit.artworkUrl100)
+        };
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  return { audioUrl: "", cover: "" };
+}
+
+app.get("/api/resolve", async (req, res) => {
+  const rawQ = String(req.query.q || "").trim();
+  if (!rawQ) return res.status(400).json({ error: "Missing query" });
+
+  const q = cleanQuery(rawQ);
+  const [candidates, direct] = await Promise.all([
+    fetchYouTubeCandidates(q),
+    fetchDirectAudioUrl(q)
+  ]);
+
+  res.json({
+    query: rawQ,
+    videoId: candidates[0] || "",
+    candidates,
+    audioUrl: direct.audioUrl,
+    cover: direct.cover
+  });
+});
+
+// 5. Batch Match Imported Tracks Against Catalog
+app.post("/api/match-tracks", async (req, res) => {
+  const incoming = Array.isArray(req.body?.tracks) ? req.body.tracks : [];
+  if (!incoming.length) return res.json({ tracks: [] });
+
+  const matched = await Promise.all(
+    incoming.slice(0, 60).map(async (item) => {
+      const q = cleanQuery(item.query || `${item.artist || ""} - ${item.title || ""}`);
+      if (!q) return item;
+      try {
+        const hits = await searchCatalogTracks(q, 1);
+        if (hits.length > 0) {
+          return {
+            title: hits[0].title,
+            artist: hits[0].artist,
+            album: hits[0].album || item.album || "",
+            duration: hits[0].duration || item.duration || 180,
+            cover: hits[0].cover || item.cover || "",
+            query: hits[0].query
+          };
+        }
+      } catch {
+        // Keep original item
+      }
+      return item;
+    })
+  );
+
+  res.json({ tracks: matched });
+});
+
+// 6. Public Spotify Link Importer
+app.post("/api/import-url", async (req, res) => {
+  const url = String(req.body?.url || "").trim();
+  if (!url.includes("spotify.com")) {
+    return res.status(400).json({ error: "Please paste a valid public Spotify URL." });
+  }
+
+  try {
+    const embedUrl = url.replace("open.spotify.com/", "open.spotify.com/embed/");
+    const pageRes = await fetch(embedUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+      },
+      signal: AbortSignal.timeout(7000)
+    });
+
+    if (!pageRes.ok) {
+      return res.status(400).json({ error: "Could not read Spotify page. Make sure it is public." });
+    }
+
+    const html = await pageRes.text();
+    const nextDataMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    if (!nextDataMatch) {
+      return res.status(400).json({ error: "No tracklist found on that Spotify link." });
+    }
+
+    const parsed = JSON.parse(nextDataMatch[1]);
+    const entity = parsed?.props?.pageProps?.state?.data?.entity || {};
+    const playlistName = entity.name || entity.title || "Spotify Import";
+    const trackList = entity.trackList || [];
+
+    if (!trackList.length) {
+      return res.status(400).json({ error: "Spotify playlist or album had 0 readable tracks." });
+    }
+
+    const rawTracks = trackList.map((t) => {
+      const title = t.title || "Unknown Title";
+      const artist = t.subtitle || "Unknown Artist";
+      const primaryArtist = artist.split(",")[0].trim();
+      return {
+        title,
+        artist,
+        album: playlistName,
+        duration: t.duration ? Math.round(t.duration / 1000) : 180,
+        cover: "",
+        query: `${primaryArtist} - ${title}`
+      };
+    });
+
+    res.json({ name: playlistName, tracks: rawTracks });
+  } catch {
+    res.status(500).json({ error: "Failed to parse Spotify link." });
+  }
+});
+
 app.listen(PORT, () => {
-  console.log(`Aetheris official metadata server running on port ${PORT}`);
+  console.log(`AETHERIS Studio backend running on port ${PORT}`);
 });
