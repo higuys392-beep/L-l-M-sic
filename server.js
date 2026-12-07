@@ -1,492 +1,256 @@
 const express = require("express");
+const cors = require("cors");
+const { execFile } = require("child_process");
 const path = require("path");
-const { Readable } = require("stream");
-const yts = require("yt-search");
-const { default: Soundcloud } = require("soundcloud.ts");
-const ytdl = require("@distube/ytdl-core");
-const { YtDlp } = require("@choewy/yt-dlp");
+const fs = require("fs");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const CLIENT_ID = process.env.SPOTIFY_CLIENT_ID || "";
-const CLIENT_SECRET = process.env.SPOTIFY_CLIENT_SECRET || "";
-
-const soundcloud = new Soundcloud();
-
-app.use((req, res, next) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Range");
-  if (req.method === "OPTIONS") return res.sendStatus(200);
-  next();
-});
-
-app.use(express.json({ limit: "15mb" }));
+app.use(cors({ origin: "*" }));
+app.use(express.json({ limit: "10mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-app.get("/api/health", (req, res) => {
-  res.json({ ok: true, spotifyConfigured: Boolean(CLIENT_ID && CLIENT_SECRET) });
-});
+// 1. In-memory caches (4-hour TTL for stream URLs)
+const streamCache = new Map();
+const inFlightResolutions = new Map();
+const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 
-let cachedToken = "";
-let tokenExpiresAt = 0;
+let cachedScClientId = null;
+let scClientIdFetchedAt = 0;
 
-async function getAppSpotifyToken() {
-  if (cachedToken && Date.now() < tokenExpiresAt - 60000) return cachedToken;
-  if (!CLIENT_ID || !CLIENT_SECRET) {
-    throw new Error("Missing SPOTIFY_CLIENT_ID or SPOTIFY_CLIENT_SECRET");
+function getCachedStream(key) {
+  const entry = streamCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts > CACHE_TTL_MS) {
+    streamCache.delete(key);
+    return null;
+  }
+  return entry.url;
+}
+
+function setCachedStream(key, url) {
+  if (streamCache.size > 2000) {
+    const oldestKey = streamCache.keys().next().value;
+    streamCache.delete(oldestKey);
+  }
+  streamCache.set(key, { url, ts: Date.now() });
+}
+
+function fetchWithTimeout(url, options = {}, timeoutMs = 4000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() =>
+    clearTimeout(timer)
+  );
+}
+
+// Provider A: Bundled standalone yt-dlp binary (full-length audio)
+function resolveViaYtDlp(query) {
+  return new Promise((resolve, reject) => {
+    const localBin = path.join(__dirname, "bin", "yt-dlp");
+    const bin = fs.existsSync(localBin) ? localBin : "yt-dlp";
+    const args = [
+      `ytsearch1:${query}`,
+      "-f",
+      "bestaudio[ext=m4a]/bestaudio",
+      "--get-url",
+      "--no-playlist",
+      "--no-warnings"
+    ];
+
+    execFile(bin, args, { timeout: 6500 }, (err, stdout) => {
+      if (err) return reject(err);
+      const url = (stdout || "").trim().split(/\r?\n/)[0];
+      if (url && url.startsWith("http")) return resolve(url);
+      reject(new Error("No yt-dlp URL"));
+    });
+  });
+}
+
+// Provider B: SoundCloud full-length progressive stream resolver
+async function getSoundCloudClientId() {
+  if (cachedScClientId && Date.now() - scClientIdFetchedAt < CACHE_TTL_MS) {
+    return cachedScClientId;
+  }
+  const homeRes = await fetchWithTimeout("https://soundcloud.com", {}, 3500);
+  const html = await homeRes.text();
+  const scriptUrls = [...html.matchAll(/https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js/g)].map(
+    m => m[0]
+  );
+
+  for (const scriptUrl of scriptUrls.slice(-4)) {
+    const jsRes = await fetchWithTimeout(scriptUrl, {}, 3500);
+    const js = await jsRes.text();
+    const match = js.match(/client_id\s*:\s*"([a-zA-Z0-9]{32})"/);
+    if (match) {
+      cachedScClientId = match[1];
+      scClientIdFetchedAt = Date.now();
+      return cachedScClientId;
+    }
+  }
+  throw new Error("Could not extract SoundCloud client_id");
+}
+
+async function resolveViaSoundCloud(query) {
+  const clientId = await getSoundCloudClientId();
+  const searchUrl = `https://api-v2.soundcloud.com/search/tracks?q=${encodeURIComponent(
+    query
+  )}&client_id=${clientId}&limit=5`;
+  const res = await fetchWithTimeout(searchUrl, {}, 3500);
+  const data = await res.json();
+
+  const fullTrack = (data.collection || []).find(
+    t =>
+      t.duration > 45000 &&
+      t.media &&
+      Array.isArray(t.media.transcodings) &&
+      t.media.transcodings.some(tr => tr.format?.protocol === "progressive")
+  );
+  if (!fullTrack) throw new Error("No full SoundCloud track");
+
+  const progressive = fullTrack.media.transcodings.find(
+    tr => tr.format?.protocol === "progressive"
+  );
+  const streamMetaRes = await fetchWithTimeout(
+    `${progressive.url}?client_id=${clientId}`,
+    {},
+    3500
+  );
+  const streamMeta = await streamMetaRes.json();
+  if (streamMeta.url) return streamMeta.url;
+  throw new Error("No progressive URL");
+}
+
+// Provider C: Parallel Piped API instances (full-length audio)
+async function resolveViaPiped(query) {
+  const instances = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.private.coffee"
+  ];
+
+  return Promise.any(
+    instances.map(async base => {
+      const sRes = await fetchWithTimeout(
+        `${base}/search?q=${encodeURIComponent(query)}&filter=music_songs`,
+        {},
+        3500
+      );
+      const sData = await sRes.json();
+      const first = (sData.items || [])[0];
+      if (!first || !first.url) throw new Error("No Piped item");
+      const videoId = first.url.split("v=")[1];
+      const stRes = await fetchWithTimeout(`${base}/streams/${videoId}`, {}, 3500);
+      const stData = await stRes.json();
+      const audioStream = (stData.audioStreams || []).sort(
+        (a, b) => (b.bitrate || 0) - (a.bitrate || 0)
+      )[0];
+      if (audioStream && audioStream.url) return audioStream.url;
+      throw new Error("No Piped audio stream");
+    })
+  );
+}
+
+// Last-resort fallback only if all full-track providers fail
+async function resolveFallbackPreview(query) {
+  const res = await fetchWithTimeout(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&media=music&limit=1`,
+    {},
+    3000
+  );
+  const data = await res.json();
+  const preview = data.results?.[0]?.previewUrl;
+  if (preview) return preview;
+  throw new Error("No audio found");
+}
+
+// Master parallel resolver with deduplication & caching
+async function resolveFullAudioUrl(query) {
+  const normalized = query.trim().toLowerCase();
+  const cached = getCachedStream(normalized);
+  if (cached) return cached;
+
+  if (inFlightResolutions.has(normalized)) {
+    return inFlightResolutions.get(normalized);
   }
 
-  const auth = Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64");
-  const res = await fetch("https://accounts.spotify.com/api/token", {
-    method: "POST",
-    headers: {
-      Authorization: `Basic ${auth}`,
-      "Content-Type": "application/x-www-form-urlencoded"
-    },
-    body: "grant_type=client_credentials"
-  });
-  const data = await res.json();
-  if (!data.access_token) throw new Error("Failed to authenticate Spotify app token");
-
-  cachedToken = data.access_token;
-  tokenExpiresAt = Date.now() + (data.expires_in || 3600) * 1000;
-  return cachedToken;
-}
-
-// Built-in RFC-4180 CSV parser (no external dependencies needed)
-function parseCsvText(text) {
-  const lines = text.split(/\r?\n/).filter(l => l.trim());
-  if (lines.length < 2) return [];
-
-  const splitLine = line => {
-    const out = [];
-    let cur = "";
-    let inQuotes = false;
-    for (let i = 0; i < line.length; i++) {
-      const ch = line[i];
-      if (ch === '"') {
-        if (inQuotes && line[i + 1] === '"') {
-          cur += '"';
-          i++;
-        } else {
-          inQuotes = !inQuotes;
-        }
-      } else if (ch === "," && !inQuotes) {
-        out.push(cur.trim());
-        cur = "";
-      } else {
-        cur += ch;
-      }
+  const job = (async () => {
+    try {
+      // Race all 3 full-length providers in parallel!
+      const fullUrl = await Promise.any([
+        resolveViaYtDlp(query),
+        resolveViaSoundCloud(query),
+        resolveViaPiped(query)
+      ]);
+      setCachedStream(normalized, fullUrl);
+      return fullUrl;
+    } catch {
+      const fallbackUrl = await resolveFallbackPreview(query);
+      setCachedStream(normalized, fallbackUrl);
+      return fallbackUrl;
+    } finally {
+      inFlightResolutions.delete(normalized);
     }
-    out.push(cur.trim());
-    return out;
-  };
+  })();
 
-  const headers = splitLine(lines[0]).map(h => h.toLowerCase().trim());
-  return lines.slice(1).map(line => {
-    const cols = splitLine(line);
-    const obj = {};
-    headers.forEach((h, idx) => {
-      obj[h] = cols[idx] || "";
-    });
-    return obj;
-  });
+  inFlightResolutions.set(normalized, job);
+  return job;
 }
 
-// 1. Live Track Search (Spotify catalog with YouTube fallback)
-app.get("/api/search", async (req, res) => {
-  const q = (req.query.q || "").trim();
-  if (!q) return res.json({ tracks: [] });
+app.get("/api/health", (req, res) => {
+  res.json({ ok: true, cachedTracks: streamCache.size });
+});
 
+// Pre-warm endpoint called by frontend for the NEXT track in queue
+app.get("/api/prepare", async (req, res) => {
+  const q = String(req.query.q || "").trim();
+  if (!q) return res.status(400).json({ error: "Missing query" });
   try {
-    if (CLIENT_ID && CLIENT_SECRET) {
-      const token = await getAppSpotifyToken();
-      const apiRes = await fetch(
-        `https://api.spotify.com/v1/search?q=${encodeURIComponent(q)}&type=track&limit=12`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-      const data = await apiRes.json();
-      const tracks = (data.tracks?.items || []).map(t => {
-        const artistStr = (t.artists || []).map(a => a.name).join(", ");
-        return {
-          title: t.name,
-          artist: artistStr,
-          album: t.album?.name || "",
-          duration: Math.round((t.duration_ms || 180000) / 1000),
-          cover: t.album?.images?.[1]?.url || t.album?.images?.[0]?.url || "",
-          scUrl: "",
-          audioUrl: `/api/stream?q=${encodeURIComponent(`${artistStr} - ${t.name}`)}`
-        };
-      });
-      return res.json({ tracks });
-    }
+    await resolveFullAudioUrl(q);
+    res.json({ ok: true });
+  } catch {
+    res.status(404).json({ ok: false });
+  }
+});
 
-    const ytRes = await yts(q);
-    const tracks = (ytRes.videos || []).slice(0, 12).map(v => ({
-      title: v.title,
-      artist: v.author?.name || "YouTube",
-      album: "YouTube Search",
-      duration: v.seconds || 180,
-      cover: v.thumbnail || "",
-      scUrl: "",
-      audioUrl: `/api/stream?q=${encodeURIComponent(v.title)}`
+// Direct stream redirect (instant browser buffering without double-proxying lag)
+app.get("/api/stream", async (req, res) => {
+  const q = String(req.query.q || "").trim();
+  if (!q) return res.status(400).send("Missing query");
+  try {
+    const audioUrl = await resolveFullAudioUrl(q);
+    res.redirect(302, audioUrl);
+  } catch (err) {
+    res.status(404).send("Stream unavailable");
+  }
+});
+
+// Fast metadata search via iTunes (instant) while audio resolves on demand
+app.get("/api/search", async (req, res) => {
+  const q = String(req.query.q || "").trim();
+  if (!q) return res.json({ tracks: [] });
+  try {
+    const r = await fetchWithTimeout(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&media=music&limit=20`,
+      {},
+      4000
+    );
+    const data = await r.json();
+    const tracks = (data.results || []).map(item => ({
+      title: item.trackName,
+      artist: item.artistName,
+      album: item.collectionName || "",
+      duration: Math.round((item.trackTimeMillis || 180000) / 1000),
+      cover: (item.artworkUrl100 || "").replace("100x100", "300x300"),
+      audioUrl: `/api/stream?q=${encodeURIComponent(`${item.artistName} - ${item.trackName}`)}`
     }));
     res.json({ tracks });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// 2. Import CSV Playlist -> Optional Spotify Metadata + Auto /api/stream Resolution
-app.post("/api/import-csv", async (req, res) => {
-  try {
-    const csvText = String(req.body?.csvText || "");
-    if (!csvText.trim()) {
-      return res.status(400).json({ error: "Empty CSV input" });
-    }
-
-    const records = parseCsvText(csvText);
-    let token = null;
-    try {
-      if (CLIENT_ID && CLIENT_SECRET) token = await getAppSpotifyToken();
-    } catch (e) {}
-
-    const tracks = [];
-    for (const norm of records) {
-      const rawTitle = norm.title || norm.track || norm["track name"] || norm.name || norm.song || "";
-      const rawArtist = norm.artist || norm.artists || norm["artist name(s)"] || norm["artist name"] || "";
-      if (!rawTitle) continue;
-
-      let title = rawTitle;
-      let artist = rawArtist || "Unknown Artist";
-      let album = norm.album || norm["album name"] || "Imported CSV";
-      let cover = norm.cover || norm.artwork || norm.image || "";
-      let duration = 180;
-
-      const rawDur = norm.duration || norm["duration (ms)"] || norm.length || "";
-      if (rawDur) {
-        if (rawDur.includes(":")) {
-          const p = rawDur.split(":").map(Number);
-          duration = p.length === 3 ? p[0] * 3600 + p[1] * 60 + p[2] : p[0] * 60 + (p[1] || 0);
-        } else if (!Number.isNaN(Number(rawDur))) {
-          const n = Number(rawDur);
-          duration = n > 3600 ? Math.round(n / 1000) : Math.round(n);
-        }
-      }
-
-      if (token) {
-        try {
-          const q = encodeURIComponent(rawArtist ? `track:${rawTitle} artist:${rawArtist}` : rawTitle);
-          const spRes = await fetch(`https://api.spotify.com/v1/search?q=${q}&type=track&limit=1`, {
-            headers: { Authorization: `Bearer ${token}` }
-          });
-          const spData = await spRes.json();
-          const spTrack = spData?.tracks?.items?.[0];
-          if (spTrack) {
-            title = spTrack.name || title;
-            artist = (spTrack.artists || []).map(a => a.name).join(", ") || artist;
-            album = spTrack.album?.name || album;
-            cover = spTrack.album?.images?.[1]?.url || spTrack.album?.images?.[0]?.url || cover;
-            if (spTrack.duration_ms) duration = Math.round(spTrack.duration_ms / 1000);
-          }
-        } catch (e) {}
-      }
-
-      const directUrl = norm.audio_url || norm.url || norm.stream_url || norm.mp3 || "";
-      const searchQuery = artist && artist !== "Unknown Artist" ? `${artist} - ${title}` : title;
-
-      tracks.push({
-        title,
-        artist,
-        album,
-        duration,
-        cover,
-        scUrl: "",
-        audioUrl: directUrl || `/api/stream?q=${encodeURIComponent(searchQuery)}`
-      });
-    }
-
-    res.json({ tracks });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// 3. Import Public Spotify OR SoundCloud Playlist / Set / Track
-app.get("/api/playlist", async (req, res) => {
-  const url = (req.query.url || "").trim();
-  if (!url) return res.status(400).json({ error: "Missing playlist URL" });
-
-  try {
-    if (url.includes("soundcloud.com")) {
-      let cleanUrl = url;
-      if (url.includes("on.soundcloud.com")) {
-        const redirectRes = await fetch(url, { redirect: "follow" });
-        cleanUrl = redirectRes.url;
-      }
-
-      if (!cleanUrl.includes("/sets/")) {
-        const single = await soundcloud.tracks.get(cleanUrl);
-        const scPermalink = single.permalink_url || cleanUrl;
-        return res.json({
-          name: single.title || "SoundCloud Track",
-          tracks: [{
-            title: single.title || "Unknown Track",
-            artist: single.user?.username || "SoundCloud Artist",
-            album: "SoundCloud",
-            duration: Math.round((single.duration || 180000) / 1000),
-            cover: single.artwork_url ? single.artwork_url.replace("-large", "-t300x300") : "",
-            scUrl: scPermalink,
-            audioUrl: `/api/stream?scUrl=${encodeURIComponent(scPermalink)}`
-          }]
-        });
-      }
-
-      const playlist = await soundcloud.playlists.get(cleanUrl);
-      const rawTracks = playlist.tracks || [];
-      const hydratedTracks = [];
-
-      for (const item of rawTracks) {
-        if (!item) continue;
-        if (item.title) {
-          hydratedTracks.push(item);
-        } else if (item.id) {
-          try {
-            const fullTrack = await soundcloud.tracks.get(item.id);
-            if (fullTrack && fullTrack.title) hydratedTracks.push(fullTrack);
-          } catch (e) {}
-        }
-      }
-
-      const tracks = hydratedTracks.map(t => ({
-        title: t.title,
-        artist: t.user?.username || "SoundCloud Artist",
-        album: playlist.title || "SoundCloud",
-        duration: Math.round((t.duration || 180000) / 1000),
-        cover: t.artwork_url ? t.artwork_url.replace("-large", "-t300x300") : "",
-        scUrl: t.permalink_url || "",
-        audioUrl: t.permalink_url
-          ? `/api/stream?scUrl=${encodeURIComponent(t.permalink_url)}`
-          : `/api/stream?q=${encodeURIComponent(`${t.user?.username || ""} - ${t.title}`)}`
-      }));
-
-      return res.json({ name: playlist.title || "SoundCloud Playlist", tracks });
-    }
-
-    const match = url.match(/playlist\/([a-zA-Z0-9]+)/);
-    if (!match) return res.status(400).json({ error: "Paste a valid Spotify or SoundCloud playlist link" });
-
-    const playlistId = match[1];
-    let playlistName = "Imported Playlist";
-    let tracks = [];
-
-    try {
-      const embedRes = await fetch(`https://open.spotify.com/embed/playlist/${playlistId}`, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36"
-        }
-      });
-      const html = await embedRes.text();
-      const nextDataMatch = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
-
-      if (nextDataMatch) {
-        const nextData = JSON.parse(nextDataMatch[1]);
-        const entity = nextData?.props?.pageProps?.state?.data?.entity;
-        if (entity?.name) playlistName = entity.name;
-
-        const trackList = entity?.trackList || [];
-        tracks = trackList
-          .filter(t => t && (t.title || t.name))
-          .map(t => {
-            const title = t.title || t.name;
-            const artist = t.subtitle || (t.artists || []).map(a => a.name).join(", ") || "Unknown Artist";
-            return {
-              title,
-              artist,
-              album: playlistName,
-              duration: Math.round((t.duration || 180000) / 1000),
-              cover: t.images?.[0]?.url || entity?.coverArt?.sources?.[0]?.url || "",
-              scUrl: "",
-              audioUrl: `/api/stream?q=${encodeURIComponent(`${artist} - ${title}`)}`
-            };
-          });
-      }
-    } catch (e) {}
-
-    if (tracks.length === 0) {
-      const token = await getAppSpotifyToken();
-      const metaRes = await fetch(`https://api.spotify.com/v1/playlists/${playlistId}`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const meta = await metaRes.json();
-      if (!metaRes.ok) throw new Error(meta.error?.message || "Playlist must be set to Public");
-      if (meta.name) playlistName = meta.name;
-
-      const inlineItems = meta.items?.items || meta.tracks?.items || [];
-      for (const entry of inlineItems) {
-        const t = entry.item || entry.track;
-        if (!t || !t.name) continue;
-        const artist = (t.artists || []).map(a => a.name).join(", ");
-        tracks.push({
-          title: t.name,
-          artist,
-          album: t.album?.name || "",
-          duration: Math.round((t.duration_ms || 180000) / 1000),
-          cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || "",
-          scUrl: "",
-          audioUrl: `/api/stream?q=${encodeURIComponent(`${artist} - ${t.name}`)}`
-        });
-      }
-
-      const total = meta.items?.total || meta.tracks?.total || tracks.length;
-      for (let offset = tracks.length; offset < total; offset += 50) {
-        const pageRes = await fetch(
-          `https://api.spotify.com/v1/playlists/${playlistId}/items?offset=${offset}&limit=50`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (!pageRes.ok) break;
-        const pageData = await pageRes.json();
-        for (const entry of pageData.items || []) {
-          const t = entry.item || entry.track;
-          if (!t || !t.name) continue;
-          const artist = (t.artists || []).map(a => a.name).join(", ");
-          tracks.push({
-            title: t.name,
-            artist,
-            album: t.album?.name || "",
-            duration: Math.round((t.duration_ms || 180000) / 1000),
-            cover: t.album?.images?.[2]?.url || t.album?.images?.[0]?.url || "",
-            scUrl: "",
-            audioUrl: `/api/stream?q=${encodeURIComponent(`${artist} - ${t.name}`)}`
-          });
-        }
-      }
-    }
-
-    if (tracks.length === 0) {
-      throw new Error("Could not extract songs—make sure the playlist is Public and not Private or Blend.");
-    }
-
-    res.json({ name: playlistName, tracks });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-// Legacy route alias
-app.get("/api/spotify-playlist", (req, res) => {
-  res.redirect(307, `/api/playlist?url=${encodeURIComponent(req.query.url || "")}`);
-});
-
-// 4. Full-Length Audio Stream Relay (SoundCloud -> ytdl-core -> yt-dlp -> Deezer)
-function cleanTrackQuery(raw) {
-  return raw
-    .replace(/\(feat\.[^)]*\)/gi, "")
-    .replace(/\[feat\.[^\]]*\]/gi, "")
-    .replace(/-\s*(remastered|radio edit|single version|deluxe).*$/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-async function pipeAudioUrl(audioUrl, mimeType, req, res) {
-  const headers = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-  };
-  if (req.headers.range) headers.Range = req.headers.range;
-
-  const audioFetch = await fetch(audioUrl, { headers, signal: AbortSignal.timeout(8000) });
-  if (!audioFetch.ok && audioFetch.status !== 206) return false;
-
-  res.status(audioFetch.status);
-  res.setHeader("Content-Type", mimeType || "audio/mpeg");
-  if (audioFetch.headers.get("content-length")) {
-    res.setHeader("Content-Length", audioFetch.headers.get("content-length"));
-  }
-  if (audioFetch.headers.get("content-range")) {
-    res.setHeader("Content-Range", audioFetch.headers.get("content-range"));
-  }
-  res.setHeader("Accept-Ranges", "bytes");
-
-  Readable.fromWeb(audioFetch.body).pipe(res);
-  return true;
-}
-
-app.get("/api/stream", async (req, res) => {
-  const rawQuery = (req.query.q || "").trim();
-  const scUrl = (req.query.scUrl || "").trim();
-
-  try {
-    // A. Direct SoundCloud stream if imported from SoundCloud
-    if (scUrl) {
-      const scClient = new Soundcloud();
-      const scStream = await scClient.util.streamTrack(scUrl);
-      res.setHeader("Content-Type", "audio/mpeg");
-      scStream.on("error", () => { if (!res.headersSent) res.status(502).end(); });
-      scStream.pipe(res);
-      return;
-    }
-
-    if (!rawQuery) return res.status(400).send("Missing query");
-    const query = cleanTrackQuery(rawQuery);
-
-    // B. Search SoundCloud top 10 results for any full-length playable upload (> 90s)
-    try {
-      const scClient = new Soundcloud();
-      const scSearch = await scClient.tracks.search({ q: query, limit: 10 });
-      const fullTrack = (scSearch.collection || []).find(
-        t => t.permalink_url && (t.policy === "ALLOW" || t.access === "playable") && (t.duration || 0) > 90000
-      );
-      if (fullTrack) {
-        const scStream = await scClient.util.streamTrack(fullTrack.permalink_url);
-        res.setHeader("Content-Type", "audio/mpeg");
-        scStream.on("error", () => { if (!res.headersSent) res.status(502).end(); });
-        scStream.pipe(res);
-        return;
-      }
-    } catch (e) {}
-
-    // C. Search YouTube for lyric/audio uploads
-    const searchResult = await yts(`${query} lyrics`);
-    const video = (searchResult.videos || []).find(v => v.seconds > 60 && v.seconds < 600) || searchResult.videos?.[0];
-
-    if (video?.url) {
-      try {
-        const agent = process.env.YT_COOKIE ? ytdl.createAgent(JSON.parse(process.env.YT_COOKIE)) : undefined;
-        const info = await ytdl.getInfo(video.url, agent ? { agent } : {});
-        const audioFormat = ytdl.chooseFormat(info.formats, {
-          quality: "highestaudio",
-          filter: "audioonly"
-        });
-        if (audioFormat?.url && (await pipeAudioUrl(audioFormat.url, audioFormat.mimeType?.split(";")[0] || "audio/mp4", req, res))) {
-          return;
-        }
-      } catch (e) {}
-
-      try {
-        const { stream } = await new YtDlp({ url: video.url }).audio().stream();
-        res.setHeader("Content-Type", "audio/webm");
-        stream.on("error", () => { if (!res.headersSent) res.status(502).end(); });
-        stream.pipe(res);
-        return;
-      } catch (e) {}
-    }
-
-    // D. Guaranteed fallback: Deezer CDN MP3 stream
-    const dzRes = await fetch(`https://api.deezer.com/search?q=${encodeURIComponent(query)}&limit=1`);
-    const dzData = await dzRes.json();
-    const previewUrl = dzData.data?.[0]?.preview;
-    if (previewUrl && (await pipeAudioUrl(previewUrl, "audio/mpeg", req, res))) {
-      return;
-    }
-
-    res.status(502).send("No playable audio source found");
-  } catch (err) {
-    if (!res.headersSent) res.status(502).send("Audio unavailable: " + err.message);
+  } catch {
+    res.status(500).json({ tracks: [] });
   }
 });
 
 app.listen(PORT, () => {
-  console.log(`Aetheris Music running on port ${PORT}`);
+  console.log(`Aetheris backend running on port ${PORT}`);
 });
