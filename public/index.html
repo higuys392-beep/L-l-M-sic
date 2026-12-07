@@ -138,16 +138,9 @@
       transform: scale(0.97);
     }
 
-    .btn-ghost {
-      background: var(--bg-elevated);
-      border: 1px solid var(--border);
-      color: var(--text-main);
-      padding: 8px 13px;
-      font-size: 0.82rem;
-    }
-
     .tabs {
       display: flex;
+      flex-wrap: wrap;
       gap: 8px;
       border-bottom: 1px solid var(--border);
       padding-bottom: 10px;
@@ -168,6 +161,49 @@
       background: var(--bg-elevated);
       border-color: var(--purple-primary);
       color: var(--purple-bright);
+    }
+
+    .import-panel {
+      display: none;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .import-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .import-group label {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .import-row {
+      display: flex;
+      gap: 8px;
+    }
+
+    .import-input,
+    .import-textarea {
+      flex: 1;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 11px 13px;
+      color: var(--text-main);
+      font-size: 0.9rem;
+      outline: none;
+    }
+
+    .import-textarea {
+      resize: vertical;
+      font-family: inherit;
     }
 
     .studio-grid {
@@ -265,7 +301,6 @@
       border-color: var(--purple-primary);
     }
 
-    /* Official YouTube IFrame Dock (>= 200x200px per YouTube IFrame API guidelines) */
     .embed-dock {
       background: var(--bg-surface);
       border: 1px solid var(--border);
@@ -303,7 +338,6 @@
       font-size: 0.9rem;
     }
 
-    /* Bottom Player Bar */
     .player-bar {
       position: fixed;
       bottom: 0;
@@ -402,11 +436,50 @@
       <button class="tab active" data-tab="search">Search Results</button>
       <button class="tab" data-tab="library">Saved Library (<span id="lib-count">0</span>)</button>
       <button class="tab" data-tab="queue">Queue (<span id="queue-count">0</span>)</button>
+      <button class="tab" data-tab="import">+ Import</button>
     </div>
 
-    <div class="studio-grid">
+    <!-- Import Panel (Spotify URL, CSV, or Tracklist) -->
+    <section id="import-panel" class="import-panel">
+      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import Playlist or Songs</div>
+
+      <div class="import-group">
+        <label>1. Paste Public Spotify Link (Playlist, Album, or Track)</label>
+        <div class="import-row">
+          <input
+            id="import-url-input"
+            class="import-input"
+            type="url"
+            placeholder="https://open.spotify.com/playlist/..."
+          />
+          <button id="btn-import-url" type="button" class="btn" style="padding:11px 16px;">Import Link</button>
+        </div>
+      </div>
+
+      <div class="import-group">
+        <label>2. Upload CSV File (Exportify / TuneMyMusic)</label>
+        <input id="import-csv-input" class="import-input" type="file" accept=".csv,text/csv" />
+      </div>
+
+      <div class="import-group">
+        <label>3. Paste Tracklist (One "Artist - Song" per line)</label>
+        <textarea
+          id="import-text-input"
+          class="import-textarea"
+          rows="4"
+          placeholder="Tame Impala - Dracula&#10;M83 - Midnight City&#10;Daft Punk - Instant Crush"
+        ></textarea>
+        <button id="btn-import-text" type="button" class="btn" style="align-self:flex-start; padding:10px 18px;">
+          Import Tracklist
+        </button>
+      </div>
+
+      <div id="import-status" style="font-size:0.84rem; color:var(--purple-bright);"></div>
+    </section>
+
+    <div id="studio-grid" class="studio-grid">
       <section id="track-list" class="track-list">
-        <div class="empty-state">Search for any official studio track above to begin.</div>
+        <div class="empty-state">Search for any official studio track above or open + Import.</div>
       </section>
 
       <aside class="embed-dock">
@@ -471,6 +544,9 @@
     const statusPill = document.getElementById("status-pill");
     const sourceBadge = document.getElementById("source-badge");
     const trackListEl = document.getElementById("track-list");
+    const importPanel = document.getElementById("import-panel");
+    const importStatus = document.getElementById("import-status");
+    const studioGrid = document.getElementById("studio-grid");
     const seekBar = document.getElementById("seek-bar");
     const timeCurrentEl = document.getElementById("time-current");
     const timeTotalEl = document.getElementById("time-total");
@@ -490,7 +566,6 @@
       return `${m}:${s < 10 ? "0" : ""}${s}`;
     }
 
-    // Check Render backend + YouTube API status
     async function checkBackendHealth() {
       try {
         const res = await fetch(`${API_BASE}/api/health`);
@@ -508,7 +583,6 @@
       }
     }
 
-    // Official YouTube IFrame Player API initialization
     window.onYouTubeIframeAPIReady = function () {
       ytPlayer = new YT.Player("yt-player", {
         width: "232",
@@ -557,6 +631,19 @@
       }
       saveState();
       renderTracks();
+    }
+
+    function switchTab(tabName) {
+      currentTab = tabName;
+      const isImport = tabName === "import";
+      importPanel.style.display = isImport ? "flex" : "none";
+      studioGrid.style.display = isImport ? "none" : "grid";
+
+      document.querySelectorAll(".tab").forEach((t) => {
+        t.classList.toggle("active", t.dataset.tab === tabName);
+      });
+
+      if (!isImport) renderTracks();
     }
 
     function renderTracks() {
@@ -673,6 +760,135 @@
       }
     }
 
+    function commitImportedTracks(tracks, label) {
+      if (!tracks.length) {
+        importStatus.textContent = "No valid tracks found to import.";
+        return;
+      }
+      const existing = new Set(library.map((t) => t.query));
+      const fresh = tracks.filter((t) => !existing.has(t.query));
+      library = [...fresh, ...library];
+      queue = [...tracks];
+      saveState();
+
+      importStatus.textContent = `Imported ${tracks.length} tracks from ${label}!`;
+      switchTab("queue");
+      playAtIndex(0);
+    }
+
+    // 1. Import via Public Spotify URL
+    document.getElementById("btn-import-url").addEventListener("click", async () => {
+      const url = document.getElementById("import-url-input").value.trim();
+      if (!url) return;
+      importStatus.textContent = "Fetching official Spotify track metadata...";
+
+      try {
+        const res = await fetch(`${API_BASE}/api/import-url`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          importStatus.textContent = data.error || "Failed to import link.";
+          return;
+        }
+        commitImportedTracks(data.tracks || [], data.name || "Spotify");
+      } catch {
+        importStatus.textContent = "Network error contacting Render backend.";
+      }
+    });
+
+    // 2. Parse Exportify / TuneMyMusic CSV Files
+    function parseCsvRow(line) {
+      const cols = [];
+      let cur = "";
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"' && line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else if (ch === '"') {
+          inQuotes = !inQuotes;
+        } else if (ch === "," && !inQuotes) {
+          cols.push(cur.trim());
+          cur = "";
+        } else {
+          cur += ch;
+        }
+      }
+      cols.push(cur.trim());
+      return cols;
+    }
+
+    document.getElementById("import-csv-input").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      const lines = text.split(/\r?\n/).filter((l) => l.trim());
+      if (lines.length < 2) {
+        importStatus.textContent = "CSV file appears empty.";
+        return;
+      }
+
+      const headers = parseCsvRow(lines[0]).map((h) => h.toLowerCase());
+      const titleIdx = headers.findIndex(
+        (h) => h.includes("track name") || h === "title" || h === "name"
+      );
+      const artistIdx = headers.findIndex((h) => h.includes("artist"));
+      const albumIdx = headers.findIndex((h) => h.includes("album"));
+      const durIdx = headers.findIndex((h) => h.includes("duration"));
+
+      if (titleIdx === -1 || artistIdx === -1) {
+        importStatus.textContent = "CSV must contain Track Name and Artist Name columns.";
+        return;
+      }
+
+      const tracks = [];
+      for (const line of lines.slice(1)) {
+        const cols = parseCsvRow(line);
+        const title = cols[titleIdx];
+        const artist = (cols[artistIdx] || "").replace(/;/g, ", ");
+        if (!title || !artist) continue;
+        const rawDur = Number(cols[durIdx] || 180000);
+        const duration = rawDur > 2000 ? Math.round(rawDur / 1000) : rawDur || 180;
+
+        tracks.push({
+          title,
+          artist,
+          album: albumIdx !== -1 ? cols[albumIdx] || "" : "",
+          duration,
+          cover: "",
+          query: `${artist} - ${title}`
+        });
+      }
+
+      commitImportedTracks(tracks, file.name);
+    });
+
+    // 3. Import Bulk "Artist - Song" Text List
+    document.getElementById("btn-import-text").addEventListener("click", () => {
+      const raw = document.getElementById("import-text-input").value;
+      const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+
+      const tracks = lines.map((line) => {
+        const parts = line.split(/\s+-\s+/);
+        const artist = parts.length >= 2 ? parts[0].trim() : "Unknown Artist";
+        const title = parts.length >= 2 ? parts.slice(1).join(" - ").trim() : line;
+        return {
+          title,
+          artist,
+          album: "",
+          duration: 180,
+          cover: "",
+          query: parts.length >= 2 ? `${artist} - ${title}` : title
+        };
+      });
+
+      commitImportedTracks(tracks, "Tracklist");
+    });
+
     btnPlay.addEventListener("click", () => {
       if (activeMode === "youtube" && ytReady && ytPlayer) {
         if (isPlaying) ytPlayer.pauseVideo();
@@ -693,7 +909,6 @@
     document.getElementById("btn-next").addEventListener("click", playNextTrack);
     document.getElementById("btn-prev").addEventListener("click", playPrevTrack);
 
-    // Sync progress bar for both YouTube IFrame and HTML5 Audio
     setInterval(() => {
       if (activeMode === "youtube" && ytReady && ytPlayer && ytPlayer.getDuration) {
         const dur = ytPlayer.getDuration() || 0;
@@ -727,10 +942,7 @@
       const q = document.getElementById("search-input").value.trim();
       if (!q) return;
 
-      currentTab = "search";
-      document.querySelectorAll(".tab").forEach((t) => {
-        t.classList.toggle("active", t.dataset.tab === "search");
-      });
+      switchTab("search");
       trackListEl.innerHTML = `<div class="empty-state">Searching catalog...</div>`;
 
       try {
@@ -744,12 +956,7 @@
     });
 
     document.querySelectorAll(".tab").forEach((tab) => {
-      tab.addEventListener("click", () => {
-        currentTab = tab.dataset.tab;
-        document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-        tab.classList.add("active");
-        renderTracks();
-      });
+      tab.addEventListener("click", () => switchTab(tab.dataset.tab));
     });
 
     saveState();
