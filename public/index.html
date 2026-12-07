@@ -553,7 +553,7 @@
       <input
         id="search-input"
         type="search"
-        placeholder="Search artist or song (e.g. Tame Impala - Dracula)..."
+        placeholder="Search YouTube Music (e.g. Tame Impala - Dracula)..."
         autocomplete="off"
       />
       <button type="submit" class="btn">Search</button>
@@ -579,7 +579,7 @@
     </section>
 
     <section id="import-panel" class="import-panel">
-      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import & Match to Catalog</div>
+      <div style="font-weight:700; font-size:1rem; color:var(--purple-bright);">Import & Match to YouTube Music</div>
 
       <div class="import-group">
         <label>1. Paste Public Spotify Link (Playlist, Album, or Track)</label>
@@ -616,7 +616,7 @@
     </section>
 
     <section id="track-list" class="track-list">
-      <div class="empty-state">Search for any official studio track above or open + Import.</div>
+      <div class="empty-state">Search any official YouTube Music song above or open + Import.</div>
     </section>
   </main>
 
@@ -753,7 +753,6 @@
       return MUSIC_NOTE_SVG;
     }
 
-    // Sync UI button 1:1 with real <audio> element state
     function syncPlayButtonFromAudio() {
       const playing = !audioEl.paused && !audioEl.ended && Boolean(audioEl.currentSrc);
       btnPlay.innerHTML = playing ? ICON_PAUSE : ICON_PLAY;
@@ -848,9 +847,12 @@
       try {
         const res = await fetch(`${API_BASE}/api/health`);
         const data = await res.json();
-        if (data.ok) {
-          statusPill.textContent = "Studio Connected";
+        if (data.ok && data.engine === "youtube-music") {
+          statusPill.textContent = "YT Music Connected";
           statusPill.className = "status-pill connected";
+        } else if (data.ok) {
+          statusPill.textContent = "Update Render Server";
+          statusPill.className = "status-pill error";
         }
       } catch {
         statusPill.textContent = "Waking Server...";
@@ -1065,7 +1067,7 @@
               <div class="art-box">${renderArtHTML(track.cover)}</div>
               <div class="track-meta">
                 <div class="track-title">${track.title}</div>
-                <div class="track-artist">${track.artist} • ${formatTime(track.duration)}</div>
+                <div class="track-artist">${track.artist}${track.album ? ` • ${track.album}` : ""} • ${formatTime(track.duration)}</div>
               </div>
               <div class="track-actions">
                 <button class="icon-btn" data-enqueue="${idx}" title="Add to Queue">+Q</button>
@@ -1158,28 +1160,32 @@
       statusPill.textContent = "Loading Track...";
       renderTracks();
 
-      // If search already gave us a direct previewUrl, try it immediately if resolve fails
-      let streamUrl = "";
+      // Direct stream URL when videoId is already known from YouTube Music search
+      let streamUrl = track.videoId
+        ? `${API_BASE}/api/stream?id=${encodeURIComponent(track.videoId)}&q=${encodeURIComponent(track.query)}`
+        : "";
       let fallbackUrl = track.previewUrl || "";
 
-      try {
-        const res = await fetch(
-          `${API_BASE}/api/resolve?q=${encodeURIComponent(track.query)}`
-        );
-        if (mySession !== activeSessionId) return;
-        if (res.ok) {
-          const resolved = await res.json();
+      if (!streamUrl) {
+        try {
+          const res = await fetch(
+            `${API_BASE}/api/resolve?id=${encodeURIComponent(track.videoId || "")}&q=${encodeURIComponent(track.query)}`
+          );
           if (mySession !== activeSessionId) return;
-          streamUrl = resolved.audioUrl || "";
-          if (resolved.fallbackUrl) fallbackUrl = resolved.fallbackUrl;
-          if (!track.cover && resolved.cover) {
-            track.cover = resolved.cover;
-            npArtBox.innerHTML = renderArtHTML(track.cover);
+          if (res.ok) {
+            const resolved = await res.json();
+            if (mySession !== activeSessionId) return;
+            streamUrl = resolved.audioUrl || "";
+            if (resolved.videoId) track.videoId = resolved.videoId;
+            if (!track.cover && resolved.cover) {
+              track.cover = resolved.cover;
+              npArtBox.innerHTML = renderArtHTML(track.cover);
+            }
             saveState();
             renderTracks();
           }
-        }
-      } catch {}
+        } catch {}
+      }
 
       if (mySession !== activeSessionId) return;
 
@@ -1467,7 +1473,7 @@
       if (!q) return;
 
       switchTab("search");
-      trackListEl.innerHTML = `<div class="empty-state">Searching catalog...</div>`;
+      trackListEl.innerHTML = `<div class="empty-state">Searching YouTube Music...</div>`;
 
       try {
         const res = await fetch(`${API_BASE}/api/search?q=${encodeURIComponent(q)}`);
