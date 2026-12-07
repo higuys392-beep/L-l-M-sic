@@ -148,7 +148,10 @@ async function resolveOfficialYouTubeVideoId(query) {
       videoId: item.id?.videoId,
       title: item.snippet?.title,
       channel: item.snippet?.channelTitle,
-      thumbnail: item.snippet?.thumbnails?.medium?.url || item.snippet?.thumbnails?.default?.url || "",
+      thumbnail:
+        item.snippet?.thumbnails?.medium?.url ||
+        item.snippet?.thumbnails?.default?.url ||
+        "",
       score: scoreOfficialChannel(item.snippet?.channelTitle, expectedArtist)
     }))
     .filter((c) => c.videoId)
@@ -160,7 +163,9 @@ async function resolveOfficialYouTubeVideoId(query) {
 async function resolveAudiusStream(query) {
   try {
     const { expectedArtist, expectedTitle } = parseQueryParts(query);
-    const cleanQuery = expectedArtist ? `${expectedArtist} ${expectedTitle}` : expectedTitle;
+    const cleanQuery = expectedArtist
+      ? `${expectedArtist} ${expectedTitle}`
+      : expectedTitle;
 
     const hostsRes = await fetchWithTimeout("https://api.audius.co", {}, 4500);
     const hostsJson = await hostsRes.json();
@@ -381,7 +386,8 @@ app.post("/api/import-url", async (req, res) => {
       .filter((t) => (t.duration_ms || 0) >= MIN_DURATION_SEC * 1000)
       .map((t) => {
         const primaryArtist = t.artists?.[0]?.name || "Unknown Artist";
-        const displayArtist = (t.artists || []).map((a) => a.name).join(", ") || primaryArtist;
+        const displayArtist =
+          (t.artists || []).map((a) => a.name).join(", ") || primaryArtist;
         return {
           title: t.name,
           artist: displayArtist,
@@ -404,7 +410,7 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
-// Persistent HTTPS YouTube IFrame host (supports instant loadVideoById switching without cold-reloading)
+// Persistent HTTPS YouTube IFrame host initialized with a valid bootstrap videoId (prevents Error 2)
 app.get("/embed-host", (req, res) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.send(`<!DOCTYPE html>
@@ -436,8 +442,9 @@ app.get("/embed-host", (req, res) => {
       player = new YT.Player("player", {
         width: "220",
         height: "200",
+        videoId: "jfKfPfyJRdk",
         playerVars: {
-          autoplay: 1,
+          autoplay: 0,
           playsinline: 1,
           rel: 0,
           modestbranding: 1,
@@ -449,15 +456,17 @@ app.get("/embed-host", (req, res) => {
             e.target.setVolume(desiredVol);
             if (pendingLoad) {
               activeSid = pendingLoad.sid;
-              e.target.loadVideoById(pendingLoad.videoId);
+              e.target.loadVideoById(pendingLoad.videoId, 0);
               pendingLoad = null;
             }
             notifyParent({ event: "host_ready" });
           },
           onStateChange: (e) => {
+            if (!activeSid) return;
             notifyParent({ event: "state", state: e.data });
           },
           onError: (e) => {
+            if (!activeSid) return;
             notifyParent({ event: "error", code: e.data });
           }
         }
@@ -480,9 +489,9 @@ app.get("/embed-host", (req, res) => {
 
       if (msg.cmd === "load") {
         activeSid = msg.sid || "";
-        if (ready && player) {
+        if (ready && player && typeof player.loadVideoById === "function") {
           player.setVolume(desiredVol);
-          player.loadVideoById(msg.videoId);
+          player.loadVideoById(msg.videoId, 0);
         } else {
           pendingLoad = { videoId: msg.videoId, sid: activeSid };
         }
