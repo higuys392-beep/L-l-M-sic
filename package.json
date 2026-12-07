@@ -1,17 +1,13 @@
 {
-  "name": "aetheris-music",
-  "version": "3.0.0",
+  "name": "aetheris-studio",
+  "version": "2.0.0",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
-    "@choewy/yt-dlp": "^1.0.4",
-    "@distube/ytdl-core": "^4.16.12",
-    "csv-parse": "^5.5.6",
+    "cors": "^2.8.5",
     "express": "^4.19.2",
-    "multer": "^1.4.5-lts.1",
-    "soundcloud.ts": "^0.6.4",
-    "yt-search": "^2.12.1"
+    "youtubei.js": "^16.0.0"
   }
 }
