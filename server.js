@@ -13,6 +13,9 @@ const metadataCache = new Map();
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const MIN_DURATION_SEC = 60;
 
+let spotifyToken = null;
+let spotifyTokenExpiresAt = 0;
+
 function getCached(key) {
   const entry = metadataCache.get(key);
   if (!entry) return null;
@@ -89,7 +92,8 @@ function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
   }
 
   if (expectedArtist) {
-    const normArtist = normalizeText(expectedArtist);
+    const primaryArtist = expectedArtist.split(",")[0].trim();
+    const normArtist = normalizeText(primaryArtist);
     if (normArtist && !haystack.includes(normArtist)) {
       return false;
     }
@@ -101,7 +105,7 @@ function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
 // Score official Topic / VEVO / Artist channels above third-party uploaders
 function scoreOfficialChannel(channelTitle, expectedArtist) {
   const ch = String(channelTitle || "").toLowerCase();
-  const artist = String(expectedArtist || "").toLowerCase();
+  const artist = String(expectedArtist || "").split(",")[0].trim().toLowerCase();
   let score = 0;
   if (ch.includes("- topic")) score += 50;
   if (ch.includes("vevo")) score += 45;
@@ -182,10 +186,43 @@ async function resolveAudiusStream(query) {
   }
 }
 
+async function getSpotifyAccessToken() {
+  const clientId = process.env.SPOTIFY_CLIENT_ID;
+  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
+  if (!clientId || !clientSecret) return null;
+
+  if (spotifyToken && Date.now() < spotifyTokenExpiresAt) {
+    return spotifyToken;
+  }
+
+  const creds = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+  const res = await fetchWithTimeout(
+    "https://accounts.spotify.com/api/token",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${creds}`,
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: "grant_type=client_credentials"
+    },
+    6000
+  );
+
+  if (!res.ok) return null;
+  const data = await res.json();
+  spotifyToken = data.access_token;
+  spotifyTokenExpiresAt = Date.now() + (data.expires_in - 60) * 1000;
+  return spotifyToken;
+}
+
 app.get("/api/health", (req, res) => {
   res.json({
     ok: true,
     youtubeApiConfigured: Boolean(process.env.YOUTUBE_API_KEY),
+    spotifyApiConfigured: Boolean(
+      process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET
+    ),
     cachedTracks: metadataCache.size
   });
 });
@@ -250,6 +287,112 @@ app.get("/api/search", async (req, res) => {
     res.json({ tracks });
   } catch {
     res.status(500).json({ tracks: [] });
+  }
+});
+
+// Import tracks from a public Spotify playlist, album, or track URL
+app.post("/api/import-url", async (req, res) => {
+  const rawUrl = String(req.body?.url || "").trim();
+  if (!rawUrl) return res.status(400).json({ error: "Missing playlist or track URL" });
+
+  const spotifyMatch = rawUrl.match(
+    /open\.spotify\.com\/(?:intl-[a-z]+\/)?(playlist|album|track)\/([a-zA-Z0-9]+)/
+  );
+
+  if (!spotifyMatch) {
+    return res.status(400).json({
+      error: "Unsupported URL. Paste a public Spotify playlist, album, or track link."
+    });
+  }
+
+  const [, kind, id] = spotifyMatch;
+  const token = await getSpotifyAccessToken();
+  if (!token) {
+    return res.status(500).json({
+      error: "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET are not configured on Render."
+    });
+  }
+
+  try {
+    let items = [];
+    let playlistName = "Imported Spotify Playlist";
+
+    if (kind === "playlist") {
+      const metaRes = await fetchWithTimeout(
+        `https://api.spotify.com/v1/playlists/${id}?fields=name`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        6000
+      );
+      if (metaRes.ok) {
+        const meta = await metaRes.json();
+        if (meta.name) playlistName = meta.name;
+      }
+
+      let nextUrl = `https://api.spotify.com/v1/playlists/${id}/tracks?limit=100`;
+      while (nextUrl && items.length < 300) {
+        const pageRes = await fetchWithTimeout(
+          nextUrl,
+          { headers: { Authorization: `Bearer ${token}` } },
+          7000
+        );
+        if (!pageRes.ok) break;
+        const page = await pageRes.json();
+        for (const entry of page.items || []) {
+          if (entry.track && entry.track.name) items.push(entry.track);
+        }
+        nextUrl = page.next;
+      }
+    } else if (kind === "album") {
+      const albumRes = await fetchWithTimeout(
+        `https://api.spotify.com/v1/albums/${id}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        7000
+      );
+      if (albumRes.ok) {
+        const album = await albumRes.json();
+        playlistName = album.name || "Imported Album";
+        const cover = album.images?.[0]?.url || "";
+        items = (album.tracks?.items || []).map((t) => ({
+          ...t,
+          album: { name: album.name, images: [{ url: cover }] }
+        }));
+      }
+    } else if (kind === "track") {
+      const trRes = await fetchWithTimeout(
+        `https://api.spotify.com/v1/tracks/${id}`,
+        { headers: { Authorization: `Bearer ${token}` } },
+        7000
+      );
+      if (trRes.ok) {
+        const tr = await trRes.json();
+        playlistName = tr.name || "Imported Track";
+        items = [tr];
+      }
+    }
+
+    const tracks = items
+      .filter((t) => (t.duration_ms || 0) >= MIN_DURATION_SEC * 1000)
+      .map((t) => {
+        const artist = (t.artists || []).map((a) => a.name).join(", ") || "Unknown Artist";
+        return {
+          title: t.name,
+          artist,
+          album: t.album?.name || "",
+          duration: Math.round((t.duration_ms || 180000) / 1000),
+          cover: t.album?.images?.[0]?.url || "",
+          query: `${artist} - ${t.name}`
+        };
+      });
+
+    if (!tracks.length) {
+      return res.status(404).json({
+        error: "No tracks found (make sure the Spotify playlist is set to Public)."
+      });
+    }
+
+    res.json({ name: playlistName, tracks });
+  } catch (err) {
+    res.status(500).json({ error: err.message || "Failed to import Spotify playlist" });
   }
 });
 
