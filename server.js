@@ -61,7 +61,6 @@ function normalizeText(str) {
     .trim();
 }
 
-// Strict original-version filter (blocks remixes, slowed/reverb, covers, live edits)
 function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
   const qLower = query.toLowerCase();
   const combined = `${String(candidateTitle || "").toLowerCase()} ${String(
@@ -102,7 +101,6 @@ function isAuthenticOriginal({ query, candidateTitle, candidateChannel }) {
   return true;
 }
 
-// Score official Topic / VEVO / Artist channels above third-party uploaders
 function scoreOfficialChannel(channelTitle, expectedArtist) {
   const ch = String(channelTitle || "").toLowerCase();
   const artist = String(expectedArtist || "").split(",")[0].trim().toLowerCase();
@@ -114,7 +112,6 @@ function scoreOfficialChannel(channelTitle, expectedArtist) {
   return score;
 }
 
-// Official YouTube Data API v3 Metadata Lookup (Music Category 10, Embeddable)
 async function resolveOfficialYouTubeVideoId(query) {
   const apiKey = process.env.YOUTUBE_API_KEY;
   if (!apiKey) return null;
@@ -154,7 +151,6 @@ async function resolveOfficialYouTubeVideoId(query) {
   return candidates[0] || null;
 }
 
-// Fallback: Open-catalog Audius stream URL for tracks with public stream endpoints
 async function resolveAudiusStream(query) {
   try {
     const hostsRes = await fetchWithTimeout("https://api.audius.co", {}, 5000);
@@ -227,7 +223,6 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// Unified official metadata endpoint for frontend playback
 app.get("/api/resolve", async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.status(400).json({ error: "Missing query" });
@@ -261,7 +256,6 @@ app.get("/api/resolve", async (req, res) => {
   res.status(404).json({ error: "No verified original track found" });
 });
 
-// Official iTunes catalog metadata search (filters out clips < 60s)
 app.get("/api/search", async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.json({ tracks: [] });
@@ -290,7 +284,6 @@ app.get("/api/search", async (req, res) => {
   }
 });
 
-// Import tracks from a public Spotify playlist, album, or track URL
 app.post("/api/import-url", async (req, res) => {
   const rawUrl = String(req.body?.url || "").trim();
   if (!rawUrl) return res.status(400).json({ error: "Missing playlist or track URL" });
@@ -394,6 +387,100 @@ app.post("/api/import-url", async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message || "Failed to import Spotify playlist" });
   }
+});
+
+// HTTPS-hosted YouTube IFrame bridge with postMessage control & telemetry for local file:// clients
+app.get("/embed/:videoId", (req, res) => {
+  const videoId = String(req.params.videoId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  if (!videoId) return res.status(400).send("Invalid video ID");
+
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <style>
+    html, body, #player { margin: 0; padding: 0; width: 100%; height: 100%; background: #000; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <div id="player"></div>
+  <script src="https://www.youtube.com/iframe_api"></script>
+  <script>
+    let player = null;
+    let ready = false;
+    let pendingId = ${JSON.stringify(videoId)};
+    let desiredVol = 85;
+
+    function notifyParent(payload) {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({ source: "aetheris-embed", ...payload }, "*");
+      }
+    }
+
+    window.onYouTubeIframeAPIReady = function () {
+      player = new YT.Player("player", {
+        width: "100%",
+        height: "100%",
+        videoId: pendingId,
+        playerVars: {
+          autoplay: 1,
+          playsinline: 1,
+          rel: 0,
+          modestbranding: 1,
+          enablejsapi: 1,
+          origin: window.location.origin
+        },
+        events: {
+          onReady: (e) => {
+            ready = true;
+            e.target.setVolume(desiredVol);
+            e.target.playVideo();
+            notifyParent({ event: "ready" });
+          },
+          onStateChange: (e) => {
+            notifyParent({ event: "state", state: e.data });
+          },
+          onError: (e) => {
+            notifyParent({ event: "error", code: e.data });
+          }
+        }
+      });
+    };
+
+    setInterval(() => {
+      if (ready && player && player.getDuration) {
+        notifyParent({
+          event: "progress",
+          currentTime: player.getCurrentTime() || 0,
+          duration: player.getDuration() || 0
+        });
+      }
+    }, 450);
+
+    window.addEventListener("message", (e) => {
+      const msg = e.data;
+      if (!msg || msg.target !== "aetheris-embed") return;
+      if (msg.cmd === "load") {
+        if (ready && player) player.loadVideoById(msg.videoId);
+        else pendingId = msg.videoId;
+      } else if (msg.cmd === "play" && ready && player) {
+        player.playVideo();
+      } else if (msg.cmd === "pause" && ready && player) {
+        player.pauseVideo();
+      } else if (msg.cmd === "stop" && ready && player) {
+        player.stopVideo();
+      } else if (msg.cmd === "seek" && ready && player) {
+        player.seekTo(msg.seconds, true);
+      } else if (msg.cmd === "volume") {
+        desiredVol = msg.volume;
+        if (ready && player) player.setVolume(desiredVol);
+      }
+    });
+  </script>
+</body>
+</html>`);
 });
 
 app.listen(PORT, () => {
