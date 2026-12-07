@@ -3,6 +3,7 @@ const cors = require("cors");
 const { execFile } = require("child_process");
 const path = require("path");
 const fs = require("fs");
+const { Readable } = require("stream");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -21,7 +22,6 @@ const COOKIES_PATH = "/tmp/yt-cookies.txt";
 function syncCookiesFile() {
   const raw = process.env.YT_COOKIES;
   if (!raw || !raw.trim()) return null;
-  // Normalize Windows CRLF to Unix LF so yt-dlp parses cleanly on Linux
   const normalized = raw.replace(/\r\n/g, "\n").trim() + "\n";
   fs.writeFileSync(COOKIES_PATH, normalized, { mode: 0o600 });
   return COOKIES_PATH;
@@ -327,8 +327,41 @@ app.get("/api/prepare", async (req, res) => {
 app.get("/api/stream", async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.status(400).send("Missing query");
+
   try {
     const { url } = await resolveBestStream(q);
+
+    // Proxy googlevideo streams through Render so IP-bound URLs play cleanly
+    if (url.includes("googlevideo.com")) {
+      const headers = {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+      };
+      if (req.headers.range) {
+        headers.Range = req.headers.range;
+      }
+
+      const upstream = await fetch(url, { headers });
+      if (!upstream.ok && upstream.status !== 206) {
+        streamCache.delete(q.toLowerCase());
+        return res.status(upstream.status).send("Upstream stream rejected");
+      }
+
+      res.status(upstream.status);
+      for (const h of [
+        "content-type",
+        "content-length",
+        "content-range",
+        "accept-ranges"
+      ]) {
+        const val = upstream.headers.get(h);
+        if (val) res.setHeader(h, val);
+      }
+
+      return Readable.fromWeb(upstream.body).pipe(res);
+    }
+
+    // SoundCloud and Audius URLs work directly via redirect
     res.redirect(302, url);
   } catch {
     res.status(404).send("No verified full-length original track found");
