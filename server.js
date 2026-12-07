@@ -15,6 +15,22 @@ const streamCache = new Map();
 const inFlight = new Map();
 const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const MIN_DURATION_SEC = 60; // Strictly reject anything under 1 minute
+const COOKIES_PATH = "/tmp/yt-cookies.txt";
+
+// Write YT_COOKIES environment variable to /tmp/yt-cookies.txt on startup
+function syncCookiesFile() {
+  const raw = process.env.YT_COOKIES;
+  if (!raw || !raw.trim()) return null;
+  // Normalize Windows CRLF to Unix LF so yt-dlp parses cleanly on Linux
+  const normalized = raw.replace(/\r\n/g, "\n").trim() + "\n";
+  fs.writeFileSync(COOKIES_PATH, normalized, { mode: 0o600 });
+  return COOKIES_PATH;
+}
+
+const activeCookiesFile = syncCookiesFile();
+if (activeCookiesFile) {
+  console.log("Loaded YouTube cookies from YT_COOKIES env var");
+}
 
 let cachedScClientId = null;
 let scClientIdFetchedAt = 0;
@@ -36,7 +52,7 @@ function setCachedStream(key, url) {
   streamCache.set(key, { url, ts: Date.now() });
 }
 
-function fetchWithTimeout(url, options = {}, timeoutMs = 4000) {
+function fetchWithTimeout(url, options = {}, timeoutMs = 4500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   return fetch(url, { ...options, signal: controller.signal }).finally(() =>
@@ -44,7 +60,6 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 4000) {
   );
 }
 
-// Extract expected artist and title from "Artist - Title"
 function parseQueryParts(query) {
   const parts = query.split(/\s+-\s+/);
   if (parts.length >= 2) {
@@ -65,7 +80,7 @@ function normalizeText(str) {
     .trim();
 }
 
-// Verify original artist & reject remixes/covers unless explicitly requested
+// Verify >= 60s duration, block remixes/covers, and confirm title/artist relevance
 function isAuthenticOriginal({ query, candidateTitle, candidateArtist, durationSec }) {
   if (!durationSec || durationSec < MIN_DURATION_SEC) return false;
 
@@ -100,34 +115,34 @@ function isAuthenticOriginal({ query, candidateTitle, candidateArtist, durationS
   const { expectedArtist, expectedTitle } = parseQueryParts(query);
   const normTitle = normalizeText(candidateTitle);
   const normArtist = normalizeText(candidateArtist);
+  const haystack = `${normArtist} ${normTitle}`;
 
-  // Check that core title words appear
+  // Require at least half of the main title words to match
   if (expectedTitle) {
     const titleWords = normalizeText(expectedTitle)
       .split(" ")
       .filter(w => w.length > 2);
     if (titleWords.length > 0) {
-      const matchedTitleWords = titleWords.filter(w => normTitle.includes(w));
-      if (matchedTitleWords.length / titleWords.length < 0.6) return false;
+      const matchedTitleWords = titleWords.filter(w => haystack.includes(w));
+      if (matchedTitleWords.length / titleWords.length < 0.5) return false;
     }
   }
 
-  // Check that the original artist matches either the uploader/artist field or the title
+  // Require at least one significant artist token in uploader or title
   if (expectedArtist) {
-    const cleanExpectedArtist = normalizeText(expectedArtist);
-    const artistTokens = cleanExpectedArtist.split(" ").filter(w => w.length > 1);
-    const haystack = `${normArtist} ${normTitle}`;
-    const artistMatch =
-      haystack.includes(cleanExpectedArtist) ||
-      (artistTokens.length > 0 &&
-        artistTokens.every(tok => haystack.includes(tok)));
-    if (!artistMatch) return false;
+    const artistTokens = normalizeText(expectedArtist)
+      .split(" ")
+      .filter(w => w.length > 2 && w !== "the");
+    if (artistTokens.length > 0) {
+      const hasArtist = artistTokens.some(tok => haystack.includes(tok));
+      if (!hasArtist) return false;
+    }
   }
 
   return true;
 }
 
-// 1. Audius Open Streaming API (checks duration >= 60s + original artist)
+// 1. Audius Open Streaming API
 async function resolveViaAudius(query) {
   const res = await fetchWithTimeout(
     `https://discoveryprovider.audius.co/v1/tracks/search?query=${encodeURIComponent(
@@ -149,7 +164,7 @@ async function resolveViaAudius(query) {
   return `https://discoveryprovider.audius.co/v1/tracks/${track.id}/stream`;
 }
 
-// 2. SoundCloud Full-Length Progressive Stream (checks duration >= 60s + original artist)
+// 2. SoundCloud Full-Length Progressive Stream
 async function getSoundCloudClientId() {
   if (cachedScClientId && Date.now() - scClientIdFetchedAt < CACHE_TTL_MS) {
     return cachedScClientId;
@@ -215,7 +230,7 @@ async function resolveViaSoundCloud(query) {
   throw new Error("No SC stream URL");
 }
 
-// 3. yt-dlp with metadata verification (fetches top 4 results, verifies artist + duration >= 60s)
+// 3. yt-dlp with YT_COOKIES authentication + original verification
 function resolveViaYtDlp(query) {
   return new Promise((resolve, reject) => {
     const localBin = path.join(__dirname, "bin", "yt-dlp");
@@ -226,8 +241,6 @@ function resolveViaYtDlp(query) {
 
     const args = [
       `ytsearch4:${searchQuery}`,
-      "--extractor-args",
-      "youtube:player_client=ios,web",
       "-f",
       "bestaudio[ext=m4a]/bestaudio",
       "--print",
@@ -236,7 +249,13 @@ function resolveViaYtDlp(query) {
       "--no-warnings"
     ];
 
-    execFile(bin, args, { timeout: 6500 }, (err, stdout) => {
+    if (fs.existsSync(COOKIES_PATH)) {
+      args.unshift("--cookies", COOKIES_PATH);
+    } else {
+      args.unshift("--extractor-args", "youtube:player_client=ios,web");
+    }
+
+    execFile(bin, args, { timeout: 8500 }, (err, stdout) => {
       if (err) return reject(err);
       const lines = (stdout || "").trim().split(/\r?\n/).filter(Boolean);
 
@@ -261,7 +280,6 @@ function resolveViaYtDlp(query) {
   });
 }
 
-// Master resolver: ONLY returns verified original tracks >= 60s (no 30s preview fallback)
 async function resolveBestStream(query) {
   const key = query.trim().toLowerCase();
   const cached = getCachedStream(key);
@@ -272,9 +290,9 @@ async function resolveBestStream(query) {
   const job = (async () => {
     try {
       const url = await Promise.any([
+        resolveViaYtDlp(query),
         resolveViaSoundCloud(query),
-        resolveViaAudius(query),
-        resolveViaYtDlp(query)
+        resolveViaAudius(query)
       ]);
       setCachedStream(key, url);
       return { url };
@@ -288,7 +306,11 @@ async function resolveBestStream(query) {
 }
 
 app.get("/api/health", (req, res) => {
-  res.json({ ok: true, cachedTracks: streamCache.size });
+  res.json({
+    ok: true,
+    cookiesLoaded: fs.existsSync(COOKIES_PATH),
+    cachedTracks: streamCache.size
+  });
 });
 
 app.get("/api/prepare", async (req, res) => {
@@ -309,7 +331,6 @@ app.get("/api/stream", async (req, res) => {
     const { url } = await resolveBestStream(q);
     res.redirect(302, url);
   } catch {
-    // Returns 404 when no verified >= 60s original track is found so the player skips cleanly
     res.status(404).send("No verified full-length original track found");
   }
 });
