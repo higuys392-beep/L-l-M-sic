@@ -389,9 +389,10 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
-// HTTPS-hosted YouTube IFrame bridge with postMessage control & auto-next telemetry
+// Session-locked HTTPS YouTube IFrame bridge (prevents stale postMessage race conditions & Error 152/153)
 app.get("/embed/:videoId", (req, res) => {
   const videoId = String(req.params.videoId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+  const sid = String(req.query.sid || "").replace(/[^a-zA-Z0-9_-]/g, "");
   if (!videoId) return res.status(400).send("Invalid video ID");
 
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -411,11 +412,12 @@ app.get("/embed/:videoId", (req, res) => {
     let player = null;
     let ready = false;
     const initialId = ${JSON.stringify(videoId)};
+    const sessionId = ${JSON.stringify(sid)};
     let desiredVol = 85;
 
     function notifyParent(payload) {
       if (window.parent && window.parent !== window) {
-        window.parent.postMessage({ source: "aetheris-embed", ...payload }, "*");
+        window.parent.postMessage({ source: "aetheris-embed", sid: sessionId, ...payload }, "*");
       }
     }
 
@@ -460,7 +462,7 @@ app.get("/embed/:videoId", (req, res) => {
 
     window.addEventListener("message", (e) => {
       const msg = e.data;
-      if (!msg || msg.target !== "aetheris-embed" || !ready || !player) return;
+      if (!msg || msg.target !== "aetheris-embed" || msg.sid !== sessionId || !ready || !player) return;
       if (msg.cmd === "play") player.playVideo();
       else if (msg.cmd === "pause") player.pauseVideo();
       else if (msg.cmd === "stop") player.stopVideo();
