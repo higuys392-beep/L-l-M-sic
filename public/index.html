@@ -792,6 +792,7 @@
     let activeTrackQuery = "";
     let activeMode = "none";
     let isPlaying = false;
+    let hasConfirmedAudioStart = false;
     let shuffleEnabled = false;
     let repeatMode = "off";
     let volumeLevel = 85;
@@ -869,7 +870,6 @@
       return `${m}:${s < 10 ? "0" : ""}${s}`;
     }
 
-    // Always route YouTube embed through the HTTPS /embed-host proxy (eliminates Error 153 on file://)
     function ensureEmbedHost() {
       if (embedHostFrame) return;
       const frame = document.createElement("iframe");
@@ -891,16 +891,33 @@
       }
     }
 
+    function armWatchdog(mySession, timeoutMs = 6000) {
+      clearTimeout(resolveWatchdog);
+      resolveWatchdog = setTimeout(() => {
+        if (mySession === activeSessionId && !hasConfirmedAudioStart) {
+          tryNextCandidateOrSkip(mySession);
+        }
+      }, timeoutMs);
+    }
+
     async function playDirectAudioFallback(url, mySession) {
       if (!url || mySession !== activeSessionId) return false;
       try {
+        // Silence YouTube embed so it can never wake up late and play over direct audio
+        sendEmbedCommand({ cmd: "stop" });
+        activeVideoId = "";
         activeMode = "audio";
         audioEl.src = url;
         audioEl.volume = isMuted ? 0 : volumeLevel / 100;
         await audioEl.play();
+        if (mySession !== activeSessionId) {
+          audioEl.pause();
+          return false;
+        }
+        hasConfirmedAudioStart = true;
         clearTimeout(resolveWatchdog);
         setPlayingState(true);
-        statusPill.textContent = "Playing Direct Audio";
+        statusPill.textContent = "Playing";
         statusPill.className = "status-pill connected";
         return true;
       } catch {
@@ -915,13 +932,8 @@
       if (embedHostBooted && candidateCursor < currentCandidates.length) {
         const nextVid = currentCandidates[candidateCursor];
         activeVideoId = nextVid;
-        clearTimeout(resolveWatchdog);
-        resolveWatchdog = setTimeout(() => {
-          if (mySession === activeSessionId && !isPlaying) {
-            tryNextCandidateOrSkip(mySession);
-          }
-        }, 5000);
-
+        hasConfirmedAudioStart = false;
+        armWatchdog(mySession, 5500);
         sendEmbedCommand({ cmd: "load", videoId: nextVid, sid: mySession });
         return;
       }
@@ -945,22 +957,37 @@
         sendEmbedCommand({ cmd: "volume", volume: isMuted ? 0 : volumeLevel });
         return;
       }
+
+      // Strictly drop stale messages from previous tracks or non-YouTube mode
       if (!activeSessionId || msg.sid !== activeSessionId) return;
       if (activeMode !== "youtube") return;
 
       if (msg.event === "state") {
         if (msg.state === 1) {
-          // Confirmed real audio playback started
+          // PLAYING
+          hasConfirmedAudioStart = true;
           clearTimeout(resolveWatchdog);
           setPlayingState(true);
           statusPill.textContent = "Playing";
           statusPill.className = "status-pill connected";
+        } else if (msg.state === 3) {
+          // BUFFERING: give it time to finish buffering without swapping songs
+          if (!hasConfirmedAudioStart) {
+            armWatchdog(activeSessionId, 7500);
+          }
         } else if (msg.state === 2) {
-          setPlayingState(false);
+          // PAUSED
+          if (hasConfirmedAudioStart) {
+            setPlayingState(false);
+          }
         } else if (msg.state === 0) {
-          handleTrackEnded();
+          // ENDED: only advance if this video actually played (prevents old video's end event from skipping new song)
+          if (hasConfirmedAudioStart) {
+            handleTrackEnded();
+          }
         }
       } else if (msg.event === "progress") {
+        if (!hasConfirmedAudioStart) return;
         ytCurrentTime = msg.currentTime || 0;
         ytDuration = msg.duration || 0;
         if (ytDuration > 0) {
@@ -969,8 +996,9 @@
           timeTotalEl.textContent = formatTime(ytDuration);
         }
       } else if (msg.event === "error") {
-        statusPill.textContent = `Switching source (${msg.code})...`;
-        tryNextCandidateOrSkip(activeSessionId);
+        if (!hasConfirmedAudioStart) {
+          tryNextCandidateOrSkip(activeSessionId);
+        }
       }
     });
 
@@ -1311,6 +1339,8 @@
       currentCandidates = [];
       candidateCursor = 0;
       fallbackAudioUrl = "";
+      hasConfirmedAudioStart = false;
+      activeMode = "none";
       setPlayingState(false);
       sendEmbedCommand({ cmd: "stop" });
       audioEl.pause();
@@ -1340,11 +1370,7 @@
       statusPill.textContent = "Loading Track...";
       renderTracks();
 
-      resolveWatchdog = setTimeout(() => {
-        if (mySession === activeSessionId && !isPlaying) {
-          tryNextCandidateOrSkip(mySession);
-        }
-      }, 6500);
+      armWatchdog(mySession, 7000);
 
       try {
         const res = await fetch(
@@ -1375,10 +1401,10 @@
         candidateCursor = 0;
         fallbackAudioUrl = resolved.audioUrl || "";
 
-        // If HTTPS embed host is reachable, use it; otherwise fall back directly to <audio>
         if (currentCandidates.length > 0 && embedHostBooted) {
           activeMode = "youtube";
           activeVideoId = currentCandidates[0];
+          armWatchdog(mySession, 6500);
           sendEmbedCommand({ cmd: "load", videoId: activeVideoId, sid: mySession });
         } else if (fallbackAudioUrl) {
           const url = fallbackAudioUrl;
@@ -1388,6 +1414,7 @@
         } else if (currentCandidates.length > 0) {
           activeMode = "youtube";
           activeVideoId = currentCandidates[0];
+          armWatchdog(mySession, 6500);
           sendEmbedCommand({ cmd: "load", videoId: activeVideoId, sid: mySession });
         } else {
           clearTimeout(resolveWatchdog);
@@ -1522,7 +1549,6 @@
       if (currentTab === "queue") renderTracks();
     });
 
-    // Uncapped chunked catalog matcher (processes playlists of any size in batches of 50)
     async function matchAndCommitImportedTracks(rawTracks, label) {
       if (!rawTracks.length) {
         importStatus.textContent = "No valid tracks found to import.";
