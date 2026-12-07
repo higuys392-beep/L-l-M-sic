@@ -63,19 +63,74 @@ function normalizeText(str) {
     .trim();
 }
 
-function isAcceptableMatch({ query, candidateTitle, candidateChannel }) {
+// Snap any raw imported track ("Artist - Title") to the identical official song in the main catalog
+async function matchCanonicalCatalogTrack(rawQuery, fallbackTrack = {}) {
+  const cleanSearch = normalizeText(rawQuery.replace(/\s+-\s+/g, " "));
+  if (!cleanSearch) return fallbackTrack;
+
+  try {
+    const r = await fetchWithTimeout(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(
+        cleanSearch
+      )}&media=music&limit=5`,
+      {},
+      5000
+    );
+    if (!r.ok) return fallbackTrack;
+    const data = await r.json();
+    const results = (data.results || []).filter(
+      (item) => (item.trackTimeMillis || 0) >= MIN_DURATION_SEC * 1000
+    );
+    if (!results.length) return fallbackTrack;
+
+    const { expectedArtist, expectedTitle } = parseQueryParts(rawQuery);
+    const normTitle = normalizeText(expectedTitle);
+    const normArtist = normalizeText(expectedArtist);
+
+    // Pick best matching original version (penalizing remixes unless requested)
+    const wantRemix = /\b(remix|rmx|slowed|sped up|nightcore|cover)\b/i.test(rawQuery);
+    const scored = results
+      .map((item) => {
+        const tNorm = normalizeText(item.trackName);
+        const aNorm = normalizeText(item.artistName);
+        let score = 0;
+        if (normTitle && tNorm === normTitle) score += 50;
+        else if (normTitle && tNorm.includes(normTitle)) score += 30;
+        if (normArtist && aNorm.includes(normArtist)) score += 40;
+        if (!wantRemix && /\b(remix|rmx|nightcore|slowed|sped up|karaoke)\b/i.test(item.trackName)) {
+          score -= 60;
+        }
+        return { item, score };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const best = scored[0].item;
+    return {
+      title: best.trackName,
+      artist: best.artistName,
+      album: best.collectionName || fallbackTrack.album || "",
+      duration: Math.round((best.trackTimeMillis || 180000) / 1000),
+      cover: (best.artworkUrl100 || "").replace("100x100", "300x300") || fallbackTrack.cover || "",
+      query: `${best.artistName} - ${best.trackName}`
+    };
+  } catch {
+    return fallbackTrack;
+  }
+}
+
+function isOriginalCandidate({ query, candidateTitle, candidateChannel }) {
   const qLower = query.toLowerCase();
   const combined = `${String(candidateTitle || "").toLowerCase()} ${String(
     candidateChannel || ""
   ).toLowerCase()}`;
 
-  // Only filter out unwanted edits if the user didn't explicitly ask for them
-  const unwantedEdits = [
-    "nightcore", "slowed", "sped up", "speed up",
-    "karaoke", "8d", "parody", "reaction", "review", "tutorial"
+  const remixOrEditTerms = [
+    "remix", "rmx", "nightcore", "slowed", "sped up", "speed up",
+    "reverb", "karaoke", "8d", "bootleg", "mashup", "parody",
+    "flip", "rework", "pitched", "bass boosted", "reaction", "tutorial"
   ];
 
-  for (const term of unwantedEdits) {
+  for (const term of remixOrEditTerms) {
     if (!qLower.includes(term) && combined.includes(term)) {
       return false;
     }
@@ -83,14 +138,13 @@ function isAcceptableMatch({ query, candidateTitle, candidateChannel }) {
 
   const { expectedTitle } = parseQueryParts(query);
   const haystack = `${normalizeText(candidateChannel)} ${normalizeText(candidateTitle)}`;
-
   const titleWords = normalizeText(expectedTitle)
     .split(" ")
     .filter((w) => w.length > 2);
 
   if (titleWords.length > 0) {
-    const matchedCount = titleWords.filter((w) => haystack.includes(w)).length;
-    if (matchedCount === 0) return false;
+    const matched = titleWords.filter((w) => haystack.includes(w)).length;
+    if (matched === 0) return false;
   }
 
   return true;
@@ -103,13 +157,14 @@ function scoreCandidate(item, expectedArtist, expectedTitle) {
   const normTitle = normalizeText(expectedTitle);
   let score = 0;
 
-  if (ch.includes("- topic")) score += 50;
-  if (ch.includes("vevo")) score += 45;
-  if (title.includes("official audio") || title.includes("official video")) score += 30;
-  if (artist && ch === artist) score += 40;
+  // Prefer official audio/lyric uploads alongside artist channels so if VEVO blocks embed, fallback plays
+  if (title.includes("official audio") || title.includes("lyrics") || title.includes("audio")) score += 45;
+  if (ch.includes("- topic")) score += 40;
+  if (artist && ch === artist) score += 35;
   if (artist && (ch.includes(artist) || title.includes(artist))) score += 25;
   if (normTitle && normalizeText(title).includes(normTitle)) score += 20;
-  if (title.includes("live") || title.includes("instrumental")) score -= 15;
+  if (ch.includes("vevo")) score += 15;
+  if (title.includes("live") || title.includes("instrumental") || title.includes("cover")) score -= 20;
 
   return score;
 }
@@ -120,7 +175,7 @@ async function queryYouTubeSearch(searchQuery, apiKey) {
     `?part=snippet` +
     `&type=video` +
     `&videoEmbeddable=true` +
-    `&maxResults=8` +
+    `&maxResults=10` +
     `&q=${encodeURIComponent(searchQuery)}` +
     `&key=${encodeURIComponent(apiKey)}`;
 
@@ -130,29 +185,33 @@ async function queryYouTubeSearch(searchQuery, apiKey) {
   return data.items || [];
 }
 
-async function resolveOfficialYouTubeVideoId(query) {
+async function resolveOriginalYouTubeCandidates(query) {
   const apiKey = process.env.YOUTUBE_API_KEY;
-  if (!apiKey) return null;
+  if (!apiKey) return [];
 
   const { expectedArtist, expectedTitle } = parseQueryParts(query);
   const primaryQuery = expectedArtist
-    ? `${expectedArtist} - ${expectedTitle}`
-    : expectedTitle;
+    ? `${expectedArtist} - ${expectedTitle} official audio`
+    : `${expectedTitle} official audio`;
 
-  // Pass 1: Exact artist + title
   let items = await queryYouTubeSearch(primaryQuery, apiKey);
 
-  // Pass 2: Fallback without punctuation/extra tags if Pass 1 was empty
-  if (!items.length && expectedTitle) {
-    const cleanFallback = `${normalizeText(expectedArtist)} ${normalizeText(expectedTitle)}`.trim();
-    if (cleanFallback && cleanFallback !== primaryQuery.toLowerCase()) {
-      items = await queryYouTubeSearch(cleanFallback, apiKey);
+  // Secondary broader search if "official audio" returned too few results
+  if (items.length < 3) {
+    const plainQuery = expectedArtist ? `${expectedArtist} - ${expectedTitle}` : expectedTitle;
+    const extraItems = await queryYouTubeSearch(plainQuery, apiKey);
+    const seen = new Set(items.map((i) => i.id?.videoId));
+    for (const it of extraItems) {
+      if (it.id?.videoId && !seen.has(it.id.videoId)) {
+        items.push(it);
+        seen.add(it.id.videoId);
+      }
     }
   }
 
-  const candidates = items
+  return items
     .filter((item) =>
-      isAcceptableMatch({
+      isOriginalCandidate({
         query,
         candidateTitle: item.snippet?.title,
         candidateChannel: item.snippet?.channelTitle
@@ -169,14 +228,8 @@ async function resolveOfficialYouTubeVideoId(query) {
       score: scoreCandidate(item, expectedArtist, expectedTitle)
     }))
     .filter((c) => c.videoId)
-    .sort((a, b) => b.score - a.score);
-
-  return candidates[0] || items[0] && {
-    videoId: items[0].id?.videoId,
-    title: items[0].snippet?.title,
-    channel: items[0].snippet?.channelTitle,
-    thumbnail: items[0].snippet?.thumbnails?.medium?.url || ""
-  } || null;
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 5);
 }
 
 async function resolveAudiusStream(query) {
@@ -201,7 +254,7 @@ async function resolveAudiusStream(query) {
     const track = (data.data || []).find(
       (t) =>
         Number(t.duration || 0) >= MIN_DURATION_SEC &&
-        isAcceptableMatch({
+        isOriginalCandidate({
           query,
           candidateTitle: t.title,
           candidateChannel: t.user?.name || t.user?.handle || ""
@@ -259,39 +312,58 @@ app.get("/api/health", (req, res) => {
   });
 });
 
+// New endpoint: Match uploaded/imported track queries against the main search catalog
+app.post("/api/match-tracks", async (req, res) => {
+  const rawTracks = Array.isArray(req.body?.tracks) ? req.body.tracks.slice(0, 150) : [];
+  if (!rawTracks.length) return res.json({ tracks: [] });
+
+  const matched = [];
+  const BATCH_SIZE = 6;
+  for (let i = 0; i < rawTracks.length; i += BATCH_SIZE) {
+    const slice = rawTracks.slice(i, i + BATCH_SIZE);
+    const results = await Promise.all(
+      slice.map((t) =>
+        matchCanonicalCatalogTrack(t.query || `${t.artist} - ${t.title}`, t)
+      )
+    );
+    matched.push(...results);
+  }
+
+  res.json({ tracks: matched });
+});
+
 app.get("/api/resolve", async (req, res) => {
-  const q = String(req.query.q || "").trim();
-  if (!q) return res.status(400).json({ error: "Missing query" });
+  const rawQ = String(req.query.q || "").trim();
+  if (!rawQ) return res.status(400).json({ error: "Missing query" });
+
+  // First normalize through the main search catalog so raw queries match the exact official song
+  const canonical = await matchCanonicalCatalogTrack(rawQ, { query: rawQ });
+  const q = canonical.query || rawQ;
 
   const key = q.toLowerCase();
   const cached = getCached(key);
   if (cached) return res.json(cached);
 
-  const ytMatch = await resolveOfficialYouTubeVideoId(q);
-  if (ytMatch && ytMatch.videoId) {
+  const [ytCandidates, audiusMatch] = await Promise.all([
+    resolveOriginalYouTubeCandidates(q),
+    resolveAudiusStream(q)
+  ]);
+
+  if (ytCandidates.length > 0 || audiusMatch) {
     const payload = {
-      type: "youtube_embed",
-      videoId: ytMatch.videoId,
-      title: ytMatch.title,
-      channel: ytMatch.channel,
-      cover: ytMatch.thumbnail
+      type: ytCandidates.length > 0 ? "youtube_embed" : "direct_audio",
+      videoId: ytCandidates[0]?.videoId || "",
+      candidates: ytCandidates.map((c) => c.videoId),
+      audioUrl: audiusMatch?.audioUrl || "",
+      cover: canonical.cover || ytCandidates[0]?.thumbnail || audiusMatch?.cover || "",
+      matchedTitle: canonical.title || "",
+      matchedArtist: canonical.artist || ""
     };
     setCached(key, payload);
     return res.json(payload);
   }
 
-  const audiusMatch = await resolveAudiusStream(q);
-  if (audiusMatch) {
-    const payload = {
-      type: "direct_audio",
-      audioUrl: audiusMatch.audioUrl,
-      cover: audiusMatch.cover
-    };
-    setCached(key, payload);
-    return res.json(payload);
-  }
-
-  res.status(404).json({ error: "No matching track found" });
+  res.status(404).json({ error: "No matching original track found" });
 });
 
 app.get("/api/search", async (req, res) => {
@@ -401,7 +473,7 @@ app.post("/api/import-url", async (req, res) => {
       }
     }
 
-    const tracks = items
+    const rawTracks = items
       .filter((t) => (t.duration_ms || 0) >= MIN_DURATION_SEC * 1000)
       .map((t) => {
         const primaryArtist = t.artists?.[0]?.name || "Unknown Artist";
@@ -417,10 +489,20 @@ app.post("/api/import-url", async (req, res) => {
         };
       });
 
-    if (!tracks.length) {
+    if (!rawTracks.length) {
       return res.status(404).json({
         error: "No tracks found (make sure the Spotify playlist is set to Public)."
       });
+    }
+
+    // Match every imported Spotify track against the main catalog search engine
+    const tracks = [];
+    for (let i = 0; i < rawTracks.length; i += 6) {
+      const batch = rawTracks.slice(i, i + 6);
+      const matched = await Promise.all(
+        batch.map((t) => matchCanonicalCatalogTrack(t.query, t))
+      );
+      tracks.push(...matched);
     }
 
     res.json({ name: playlistName, tracks });
@@ -429,7 +511,6 @@ app.post("/api/import-url", async (req, res) => {
   }
 });
 
-// Persistent HTTPS YouTube IFrame host
 app.get("/embed-host", (req, res) => {
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.send(`<!DOCTYPE html>
